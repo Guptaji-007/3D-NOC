@@ -661,6 +661,7 @@ void NoximNoC::entry(){  //Foster big modified - 09/11/12
 				transPwr2PtraceFile();
 				HS_interface->Temperature_calc(instPowerTrace, TemperatureTrace);
 				setTemperature();
+				logLiveTemperature();
 
 				//temperature effect inversion (TEI)
 				//added by A.Norollah -- 2017.July.21
@@ -885,6 +886,27 @@ NoximTile *NoximNoC::searchNode(const int id) const{
 	return t[node.x][node.y][node.z];
 }
 
+bool NoximNoC::reloadTraffic(const char *filename)
+{
+	if (NoximGlobalParams::traffic_distribution != TRAFFIC_TABLE_BASED)
+		return false;
+
+	if (!gttable.reload(filename))
+		return false;
+
+	refreshTrafficSources();
+	return true;
+}
+
+void NoximNoC::refreshTrafficSources()
+{
+	for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)
+	for (int y = 0; y < NoximGlobalParams::mesh_dim_y; y++)
+	for (int x = 0; x < NoximGlobalParams::mesh_dim_x; x++)
+		t[x][y][z]->pe->never_transmit =
+			(gttable.occurrencesAsSource(t[x][y][z]->pe->local_id) == 0);
+}
+
 //----------Modified by CMH
 void NoximNoC::transPwr2PtraceFile()
 {
@@ -1102,6 +1124,29 @@ void NoximNoC::setTemperature(){
 	}
 
 
+}
+
+void NoximNoC::logLiveTemperature()
+{
+	if (!live_temperature_log.is_open())
+		return;
+
+	double maximum = 0.0;
+	double total = 0.0;
+	int router_count = 0;
+	for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)
+	for (int y = 0; y < NoximGlobalParams::mesh_dim_y; y++)
+	for (int x = 0; x < NoximGlobalParams::mesh_dim_x; x++) {
+		double temperature = t[x][y][z]->r->stats.temperature;
+		maximum = max(maximum, temperature);
+		total += temperature;
+		router_count++;
+	}
+
+	live_temperature_log << getCurrentCycleNum() << ","
+		<< maximum << ","
+		<< (router_count ? total / router_count : 0.0) << "\n";
+	live_temperature_log.flush();
 }
 
 bool NoximNoC::EmergencyDecision()

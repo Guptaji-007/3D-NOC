@@ -42,6 +42,8 @@ struct NoximGlobalParams {
     static int                          traffic_distribution;
     static char                         traffic_table_filename[128];
     static int                          simulation_time;
+	static int                          traffic_epoch_cycles;
+	static char                         traffic_epoch_dir[256];
     static int                          stats_warm_up_time;
     static int                          rnd_generator_seed;
     static bool                         detailed;

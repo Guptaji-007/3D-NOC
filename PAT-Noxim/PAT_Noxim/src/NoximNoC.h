@@ -195,6 +195,9 @@ SC_MODULE(NoximNoC)
 		//---------- Hot spot interface BY CMH <start>
 		//HS_initial();
 		HS_interface = new Thermal_IF(NoximGlobalParams::mesh_dim_x,NoximGlobalParams::mesh_dim_y, NoximGlobalParams::mesh_dim_z);
+		live_temperature_log.open("results/TEMP/live_temperature.csv", ios::out);
+		if (live_temperature_log.is_open())
+			live_temperature_log << "cycle,max_router_temperature,average_router_temperature\n";
 		instPowerTrace   .resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
 		overallPowerTrace.resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
 		TemperatureTrace .resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
@@ -205,17 +208,21 @@ SC_MODULE(NoximNoC)
     }
     ~NoximNoC() 
 	{ 
+	  if (live_temperature_log.is_open()) live_temperature_log.close();
 	  delete HS_interface; 
 	};
 	// Support methods
     NoximTile *searchNode(const int id) const;
 	bool EmergencyDecision();
+	bool reloadTraffic(const char *filename);
+	void refreshTrafficSources();
 
   private:
 
 	    void buildMesh();
 		void entry();
 	    Thermal_IF* HS_interface;
+	    ofstream live_temperature_log;
         //Power trace	
 		vector<double> instPowerTrace;
 		vector<double> overallPowerTrace;
@@ -231,7 +238,8 @@ SC_MODULE(NoximNoC)
 		void DistributedThrottle(bool &isEmergency);
 		//Temperature trace 
 		vector<double> TemperatureTrace;
-        void setTemperature();
+		void setTemperature();
+		void logLiveTemperature();
 		void calROC(int &col_max, int &col_min, int &row_max, int &row_min,int non_beltway_layer);
 		void setCleanStage();
 		void EndCleanStage();

@@ -17,6 +17,7 @@
 #include "NoximCmdLineParser.h"
 #include "NoximLog.h"
 #include <sys/stat.h>
+#include <cstdio>
 
 using namespace std;
 
@@ -50,6 +51,8 @@ float                        NoximGlobalParams::probability_of_retransmission = 
 int                          NoximGlobalParams::traffic_distribution          = DEFAULT_TRAFFIC_DISTRIBUTION;
 char                         NoximGlobalParams::traffic_table_filename[128]   = DEFAULT_TRAFFIC_TABLE_FILENAME;
 int                          NoximGlobalParams::simulation_time               = DEFAULT_SIMULATION_TIME;
+int                          NoximGlobalParams::traffic_epoch_cycles          = 0;
+char                         NoximGlobalParams::traffic_epoch_dir[256]        = "";
 int                          NoximGlobalParams::stats_warm_up_time            = DEFAULT_STATS_WARM_UP_TIME;
 int                          NoximGlobalParams::rnd_generator_seed            = time(NULL);
 bool                         NoximGlobalParams::detailed                      = DEFAULT_DETAILED;
@@ -150,7 +153,30 @@ int sc_main(int arg_num, char *arg_vet[])
 		
 	// }
 	// sc_start(NoximGlobalParams::simulation_time * CYCLE_PERIOD - getCurrentCycleNum() , SC_NS);
-	sc_start(NoximGlobalParams::simulation_time * CYCLE_PERIOD , SC_NS);
+	if (NoximGlobalParams::traffic_epoch_cycles > 0 &&
+	    NoximGlobalParams::traffic_epoch_dir[0] != '\0') {
+		const int target_cycle = getCurrentCycleNum() + NoximGlobalParams::simulation_time;
+		int epoch = 0;
+		while (getCurrentCycleNum() < target_cycle) {
+			int remaining = target_cycle - getCurrentCycleNum();
+			int chunk = min(remaining, NoximGlobalParams::traffic_epoch_cycles);
+			sc_start(chunk * CYCLE_PERIOD, SC_NS);
+
+			if (getCurrentCycleNum() < target_cycle) {
+				char epoch_filename[512];
+				snprintf(epoch_filename, sizeof(epoch_filename), "%s/traffic_epoch_%03d.txt",
+					NoximGlobalParams::traffic_epoch_dir, ++epoch);
+				if (n->reloadTraffic(epoch_filename))
+					cout << "Reloaded traffic epoch " << epoch << " at cycle "
+					     << getCurrentCycleNum() << endl;
+				else
+					cout << "No valid traffic epoch " << epoch << " at cycle "
+					     << getCurrentCycleNum() << "; keeping current table" << endl;
+			}
+		}
+	} else {
+		sc_start(NoximGlobalParams::simulation_time * CYCLE_PERIOD , SC_NS);
+	}
 
     // Close the simulation
 	cout << "Noxim simulation completed."                        << endl;

@@ -96,6 +96,17 @@ bool NoximGlobalTrafficTable::load(const char *fname)
     return true;
 }
 
+bool NoximGlobalTrafficTable::reload(const char *fname)
+{
+	NoximGlobalTrafficTable candidate;
+	if (!candidate.load(fname))
+		return false;
+
+	hash_traffic_table.swap(candidate.hash_traffic_table);
+	traffic_table.swap(candidate.traffic_table);
+	return true;
+}
+
 double NoximGlobalTrafficTable::getCumulativePirPor(const int src_id,
 						    const int ccycle,
 						    const bool pir_not_por,
