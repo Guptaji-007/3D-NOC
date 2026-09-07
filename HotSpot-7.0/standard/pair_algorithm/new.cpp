@@ -1292,7 +1292,17 @@ void apply_resume_state()
     {
         int id = apps[i].id;
         map<int, string>::iterator it = resume_status.find(id);
-        string status = (it == resume_status.end()) ? "pending" : it->second;
+        // An application with no S line has never been placed (deferred for
+        // lack of free cores), so "pending" is the right default - completed
+        // ones always carry an explicit "done" line from the generator's
+        // durable completed-app set. Log it: if a finished application ever
+        // reaches this branch it would be silently re-run.
+        string status = "pending";
+        if (it != resume_status.end())
+            status = it->second;
+        else
+            cout << "resume: application " << id
+                 << " has no recorded state, treating as unplaced" << endl;
 
         if (status == "done")
         {
