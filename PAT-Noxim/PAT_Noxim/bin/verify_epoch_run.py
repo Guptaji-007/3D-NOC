@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Check the correctness invariants of a dynamic epoch run.
+
+Run from the noxim bin directory after an epoch-mode simulation:
+
+    python3 verify_epoch_run.py [--dir epoch_traffic] [--ledger task_ledger.json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+STATE_RE = re.compile(r"runtime_state_epoch_(\d+)\.json$")
+TRAFFIC_RE = re.compile(r"traffic_epoch_(\d+)\.txt$")
+
+
+def numbered(paths, pattern):
+    out = []
+    for path in paths:
+        match = pattern.search(path.name)
+        if match:
+            out.append((int(match.group(1)), path))
+    return [p for _, p in sorted(out)]
+
+
+def read_traffic(path: Path):
+    rows = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("%"):
+            continue
+        f = line.split()
+        rows.append((int(f[0]), int(f[1]), float(f[2]), float(f[3]),
+                     int(f[4]), int(f[5])))
+    return rows
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", type=Path, default=Path("epoch_traffic"))
+    ap.add_argument("--ledger", type=Path, default=Path("task_ledger.json"))
+    args = ap.parse_args()
+
+    ledger = json.loads(args.ledger.read_text())
+    total_nodes = ledger["mesh"]["total_nodes"]
+    app_of_flow = {}
+    for app in ledger["apps"]:
+        for e in app["edges"]:
+            app_of_flow.setdefault((e["src_node"], e["dst_node"]), set()).add(app["id"])
+
+    states = numbered(args.dir.glob("runtime_state_epoch_*.json"), STATE_RE)
+    traffics = numbered(args.dir.glob("traffic_epoch_*.txt"), TRAFFIC_RE)
+    if not states:
+        print(f"FAIL: no state files in {args.dir}")
+        return 1
+
+    errs = []
+
+    # --- states: observed delivery is monotonic per flow -------------------
+    prev = {}
+    for path in states:
+        d = json.loads(path.read_text())
+        if "flows" not in d:
+            errs.append(f"{path.name}: no 'flows' (stale pre-Phase-2 binary)")
+            continue
+        for f in d["flows"]:
+            k = (f["src"], f["dst"])
+            if k in prev and f["received_packets"] < prev[k]:
+                errs.append(f"{path.name}: {k} packets went "
+                            f"{prev[k]} -> {f['received_packets']}")
+            prev[k] = f["received_packets"]
+
+    # --- traffic files: shrinking, future-windowed, valid ------------------
+    seen_apps_prev = None
+    last_end = None
+    for path in traffics:
+        rows = read_traffic(path)
+        if not rows:
+            errs.append(f"{path.name}: empty traffic file")
+            continue
+
+        apps_here = set()
+        for i, (s, d, pir, por, on, off) in enumerate(rows):
+            if not 0 <= s < total_nodes or not 0 <= d < total_nodes:
+                errs.append(f"{path.name} row {i}: node out of [0,{total_nodes})")
+            if not 0.0 <= pir <= 1.0 or not 0.0 <= por <= 1.0:
+                errs.append(f"{path.name} row {i}: pir/por outside [0,1]")
+            if not on < off:
+                errs.append(f"{path.name} row {i}: window_on >= window_off")
+            if last_end is not None and on < last_end - 1:
+                errs.append(f"{path.name} row {i}: window {on} rewinds before "
+                            f"previous epoch end {last_end}")
+            apps_here |= app_of_flow.get((s, d), set())
+        last_end = rows[0][5]
+
+        # completed applications must never come back
+        if seen_apps_prev is not None:
+            revived = apps_here - seen_apps_prev
+            if revived:
+                errs.append(f"{path.name}: apps {sorted(revived)} reappeared "
+                            "after being dropped")
+        seen_apps_prev = apps_here
+
+        print(f"{path.name}: {len(rows):5d} rows, window [{rows[0][4]}, {rows[0][5]}), "
+              f"{len(apps_here)} apps active")
+
+    if errs:
+        print("\nFAIL")
+        for e in errs:
+            print("  -", e)
+        return 1
+
+    print(f"\nOK: {len(states)} states, {len(traffics)} traffic files; "
+          "delivery monotonic, no completed app revived, windows advance")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

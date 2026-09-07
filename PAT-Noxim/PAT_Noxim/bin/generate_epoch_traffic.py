@@ -1,137 +1,288 @@
 #!/usr/bin/env python3
-"""Generate the next epoch's complete Noxim traffic table."""
+"""Generate the next epoch's Noxim traffic table from observed delivery.
+
+Joins the static mapping ledger (mapping/task_ledger.json, written by the
+pair_algorithm mapper) with Noxim's observed per-flow delivery
+(runtime_state_epoch_NNN.json) to decide which applications have actually
+finished, then emits a traffic table containing only the unfinished ones,
+retimed into the next epoch window.
+
+Completion is decided from measurements only:
+  * an edge is delivered when it has received >= --done-fraction of its
+    expected packets, or
+  * when its received count has not moved for --quiet-epochs consecutive
+    epoch boundaries (and something did arrive at some point).
+An application is done when every one of its edges is delivered. The set of
+done applications is accumulated across the whole state history, so it only
+ever grows.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
+import sys
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 
-
-@dataclass
-class TrafficRecord:
-    source: int
-    destination: int
-    pir: float
-    por: float
+STATE_RE = re.compile(r"runtime_state_epoch_(\d+)\.json$")
 
 
-def read_state(path: Path) -> tuple[int, set[int]]:
-    with path.open(encoding="utf-8") as state_file:
-        state = json.load(state_file)
+# --------------------------------------------------------------------------
+# loading
+# --------------------------------------------------------------------------
 
-    cycle = state.get("cycle")
-    entities = state.get("entities")
-    if not isinstance(cycle, int) or not isinstance(entities, list):
-        raise ValueError("state JSON must contain integer cycle and entities list")
+def load_ledger(path: Path) -> dict:
+    with path.open(encoding="utf-8") as handle:
+        ledger = json.load(handle)
 
-    completed = set()
-    for entity in entities:
-        if not isinstance(entity, dict):
-            raise ValueError("each state entity must be an object")
-        source = entity.get("source")
-        status = entity.get("status")
-        if not isinstance(source, int) or status not in {"pending", "active", "completed"}:
-            raise ValueError("each entity needs an integer source and valid status")
-        if status == "completed":
-            completed.add(source)
+    if not isinstance(ledger.get("apps"), list):
+        raise ValueError(f"{path}: missing 'apps' list")
 
-    return cycle, completed
+    mesh = ledger.get("mesh") or {}
+    total_nodes = mesh.get("total_nodes")
+    if not isinstance(total_nodes, int) or total_nodes <= 0:
+        raise ValueError(f"{path}: missing mesh.total_nodes")
 
-
-def read_completed_history(state_path: Path) -> set[int]:
-    completed = set()
-    for history_path in state_path.parent.glob("runtime_state_epoch_*.json"):
-        _, history_completed = read_state(history_path)
-        completed.update(history_completed)
-    return completed
-
-
-def read_traffic(path: Path) -> list[TrafficRecord]:
-    records = []
-    with path.open(encoding="utf-8") as traffic_file:
-        for line_number, raw_line in enumerate(traffic_file, 1):
-            line = raw_line.strip()
-            if not line or line.startswith("%"):
-                continue
-            fields = line.split()
-            if len(fields) < 4:
-                raise ValueError(f"{path}:{line_number}: expected at least 4 fields")
-            try:
-                source = int(fields[0])
-                destination = int(fields[1])
-                pir = float(fields[2])
-                por = float(fields[3])
-            except ValueError as error:
-                raise ValueError(f"{path}:{line_number}: invalid traffic record") from error
-            if source < 0 or destination < 0:
-                raise ValueError(f"{path}:{line_number}: node IDs must be non-negative")
-            if not 0.0 <= pir <= 1.0 or not 0.0 <= por <= 1.0:
-                raise ValueError(f"{path}:{line_number}: PIR and POR must be between 0 and 1")
-            records.append(TrafficRecord(source, destination, pir, por))
-
-    if not records:
-        raise ValueError(f"{path}: traffic table is empty")
-    return records
+    for app in ledger["apps"]:
+        if not isinstance(app.get("id"), int):
+            raise ValueError(f"{path}: app without integer id")
+        for edge in app.get("edges", []):
+            for key in ("src_node", "dst_node", "pir", "window_on",
+                        "window_off", "expected_packets"):
+                if key not in edge:
+                    raise ValueError(
+                        f"{path}: app {app['id']} edge missing '{key}'")
+            if not 0 <= edge["src_node"] < total_nodes:
+                raise ValueError(f"{path}: src_node {edge['src_node']} out of range")
+            if not 0 <= edge["dst_node"] < total_nodes:
+                raise ValueError(f"{path}: dst_node {edge['dst_node']} out of range")
+    return ledger
 
 
-def write_atomic(path: Path, records: list[TrafficRecord], start: int, end: int) -> None:
+def load_state(path: Path) -> dict:
+    with path.open(encoding="utf-8") as handle:
+        state = json.load(handle)
+
+    if "flows" not in state:
+        raise ValueError(
+            f"{path}: no 'flows' key (keys={list(state)}). This file came from a "
+            "pre-Phase-2 noxim binary; delete the epoch dir and re-run.")
+    if not isinstance(state.get("cycle"), int):
+        raise ValueError(f"{path}: missing integer 'cycle'")
+    return state
+
+
+def state_history(state_path: Path) -> list[Path]:
+    """Every runtime_state file up to and including state_path, in epoch order."""
+    current = STATE_RE.search(state_path.name)
+    if not current:
+        raise ValueError(f"{state_path}: name must be runtime_state_epoch_NNN.json")
+    limit = int(current.group(1))
+
+    found = []
+    for candidate in state_path.parent.glob("runtime_state_epoch_*.json"):
+        match = STATE_RE.search(candidate.name)
+        if match and int(match.group(1)) <= limit:
+            found.append((int(match.group(1)), candidate))
+    return [path for _, path in sorted(found)]
+
+
+def received_by_flow(state: dict) -> dict[tuple[int, int], int]:
+    """Observed complete packets per (src, dst) at this epoch boundary."""
+    counts: dict[tuple[int, int], int] = {}
+    for flow in state["flows"]:
+        key = (flow["src"], flow["dst"])
+        counts[key] = max(counts.get(key, 0), int(flow["received_packets"]))
+    return counts
+
+
+# --------------------------------------------------------------------------
+# completion
+# --------------------------------------------------------------------------
+
+def expected_by_flow(ledger: dict) -> dict[tuple[int, int], float]:
+    """Expected packets per (src, dst), summed when several edges share a pair."""
+    expected: dict[tuple[int, int], float] = {}
+    for app in ledger["apps"]:
+        for edge in app["edges"]:
+            key = (edge["src_node"], edge["dst_node"])
+            expected[key] = expected.get(key, 0.0) + float(edge["expected_packets"])
+    return expected
+
+
+def delivered_flows(ledger: dict, history: list[dict], done_fraction: float,
+                    quiet_epochs: int) -> set[tuple[int, int]]:
+    """(src, dst) pairs whose traffic is judged complete, from observation only."""
+    expected = expected_by_flow(ledger)
+    series = [received_by_flow(state) for state in history]
+    latest = series[-1]
+
+    delivered = set()
+    for key, want in expected.items():
+        got = latest.get(key, 0)
+
+        # rule 1: enough of the expected volume arrived
+        if want > 0 and got >= done_fraction * want:
+            delivered.add(key)
+            continue
+
+        # rule 2: something arrived, then the count stopped moving
+        if got > 0 and len(series) > quiet_epochs:
+            window = [snapshot.get(key, 0) for snapshot in series[-(quiet_epochs + 1):]]
+            if len(set(window)) == 1:
+                delivered.add(key)
+    return delivered
+
+
+def classify_apps(ledger: dict, delivered: set[tuple[int, int]],
+                  received: dict[tuple[int, int], int]) -> dict[int, str]:
+    """done    = every edge delivered
+       running = at least one edge delivered or partially received
+       pending = nothing has arrived on any edge yet
+
+    The done/running split is what Phase 3b relies on: running applications
+    keep their existing placement, pending ones may be re-mapped freely.
+    """
+    status = {}
+    for app in ledger["apps"]:
+        edges = app["edges"]
+        if not edges:
+            status[app["id"]] = "done"
+            continue
+        keys = [(e["src_node"], e["dst_node"]) for e in edges]
+        if all(key in delivered for key in keys):
+            status[app["id"]] = "done"
+        elif any(key in delivered or received.get(key, 0) > 0 for key in keys):
+            status[app["id"]] = "running"
+        else:
+            status[app["id"]] = "pending"
+    return status
+
+
+# --------------------------------------------------------------------------
+# emission
+# --------------------------------------------------------------------------
+
+def build_rows(ledger: dict, status: dict[int, str], start: int,
+               end: int) -> list[tuple]:
+    rows = []
+    for app in ledger["apps"]:
+        if status[app["id"]] == "done":
+            continue
+        for edge in app["edges"]:
+            rows.append((edge["src_node"], edge["dst_node"],
+                         float(edge["pir"]), float(edge["pir"]),
+                         start, end, app["id"]))
+    return rows
+
+
+def check_invariants(rows: list[tuple], ledger: dict, status: dict[int, str],
+                     start: int, end: int) -> list[str]:
+    total_nodes = ledger["mesh"]["total_nodes"]
+    done = {app_id for app_id, state in status.items() if state == "done"}
+
+    errors = []
+    if not rows:
+        errors.append("no rows to emit (every application is complete)")
+    if not start < end:
+        errors.append(f"empty epoch window [{start}, {end})")
+
+    for index, (src, dst, pir, por, w_on, w_off, app_id) in enumerate(rows):
+        where = f"row {index} (app {app_id})"
+        if app_id in done:
+            errors.append(f"{where}: belongs to a completed application")
+        if not 0 <= src < total_nodes or not 0 <= dst < total_nodes:
+            errors.append(f"{where}: node id out of [0,{total_nodes})")
+        if not 0.0 <= pir <= 1.0 or not 0.0 <= por <= 1.0:
+            errors.append(f"{where}: pir/por outside [0,1]")
+        if w_on < start:
+            errors.append(f"{where}: window starts at {w_on}, before cycle {start}")
+        if not w_on < w_off:
+            errors.append(f"{where}: window_on {w_on} >= window_off {w_off}")
+    return errors
+
+
+def write_atomic(path: Path, rows: list[tuple]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            for record in records:
-                output.write(
-                    f"{record.source} {record.destination} "
-                    f"{record.pir:g} {record.por:g} {start} {end} {end + 1}\n"
-                )
+            for src, dst, pir, por, w_on, w_off, _ in rows:
+                output.write(f"{src} {dst} {pir:g} {por:g} {w_on} {w_off} {w_off + 1}\n")
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary_name, path)
+        os.replace(temporary, path)
     except Exception:
         try:
-            os.unlink(temporary_name)
+            os.unlink(temporary)
         except FileNotFoundError:
             pass
         raise
 
 
+# --------------------------------------------------------------------------
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--start-cycle", type=int)
+    parser.add_argument("--ledger", required=True, type=Path,
+                        help="mapping/task_ledger.json from the mapper")
+    parser.add_argument("--state", required=True, type=Path,
+                        help="this epoch's runtime_state_epoch_NNN.json")
+    parser.add_argument("--output", required=True, type=Path,
+                        help="traffic table to write for the next epoch")
     parser.add_argument("--epoch-cycles", required=True, type=int)
+    parser.add_argument("--start-cycle", type=int,
+                        help="defaults to the cycle recorded in --state")
+    parser.add_argument("--done-fraction", type=float, default=0.9,
+                        help="delivered when received >= this fraction of expected")
+    parser.add_argument("--quiet-epochs", type=int, default=1,
+                        help="delivered when the count is unchanged this many epochs")
+    parser.add_argument("--report", type=Path,
+                        help="optional JSON dump of per-app status")
     args = parser.parse_args()
 
     if args.epoch_cycles <= 0:
         parser.error("--epoch-cycles must be positive")
+    if not 0.0 < args.done_fraction <= 1.0:
+        parser.error("--done-fraction must be in (0,1]")
 
-    state_cycle, completed_sources = read_state(args.state)
-    completed_sources.update(read_completed_history(args.state))
-    start_cycle = state_cycle if args.start_cycle is None else args.start_cycle
-    if start_cycle < 0:
+    ledger = load_ledger(args.ledger)
+    history = [load_state(path) for path in state_history(args.state)]
+    if not history:
+        parser.error(f"no state files found next to {args.state}")
+
+    start = history[-1]["cycle"] if args.start_cycle is None else args.start_cycle
+    if start < 0:
         parser.error("--start-cycle must be non-negative")
-    end_cycle = start_cycle + args.epoch_cycles
+    end = start + args.epoch_cycles
 
-    candidate_records = read_traffic(args.candidate)
-    next_records = [
-        record for record in candidate_records if record.source not in completed_sources
-    ]
-    if not next_records:
-        raise ValueError("all candidate traffic sources are already completed")
+    delivered = delivered_flows(ledger, history, args.done_fraction, args.quiet_epochs)
+    status = classify_apps(ledger, delivered, received_by_flow(history[-1]))
+    rows = build_rows(ledger, status, start, end)
 
-    write_atomic(args.output, next_records, start_cycle, end_cycle)
-    print(
-        f"generated {args.output} with {len(next_records)} records "
-        f"for cycles [{start_cycle}, {end_cycle})"
-    )
+    errors = check_invariants(rows, ledger, status, start, end)
+    if errors:
+        for error in errors:
+            print(f"generate_epoch_traffic: {error}", file=sys.stderr)
+        return 1
+
+    write_atomic(args.output, rows)
+
+    tally = {name: sum(1 for s in status.values() if s == name)
+             for name in ("done", "running", "pending")}
+    print(f"generated {args.output}: {len(rows)} rows for cycles [{start}, {end}) | "
+          f"apps done={tally['done']} running={tally['running']} "
+          f"pending={tally['pending']} | flows delivered={len(delivered)}")
+
+    if args.report:
+        with args.report.open("w", encoding="utf-8") as handle:
+            json.dump({"cycle": start, "epoch_window": [start, end],
+                       "apps": status, "delivered_flows": len(delivered),
+                       "rows_emitted": len(rows)}, handle, indent=2)
     return 0
 
 

@@ -67,6 +67,7 @@ int                          NoximGlobalParams::traffic_epoch_cycles          = 
 char                         NoximGlobalParams::traffic_epoch_dir[256]        = "";
 char                         NoximGlobalParams::traffic_epoch_generator[256]  = "generate_epoch_traffic.py";
 char                         NoximGlobalParams::traffic_epoch_candidate[256]  = "";
+char                         NoximGlobalParams::traffic_epoch_ledger[256]     = "";
 int                          NoximGlobalParams::stats_warm_up_time            = DEFAULT_STATS_WARM_UP_TIME;
 int                          NoximGlobalParams::rnd_generator_seed            = time(NULL);
 bool                         NoximGlobalParams::detailed                      = DEFAULT_DETAILED;
@@ -190,9 +191,14 @@ int sc_main(int arg_num, char *arg_vet[])
 					: NoximGlobalParams::traffic_table_filename;
 				string generator_command = "python3 " + shellQuote(NoximGlobalParams::traffic_epoch_generator)
 					+ " --state " + shellQuote(state_filename)
-					+ " --candidate " + shellQuote(candidate)
 					+ " --output " + shellQuote(epoch_filename)
 					+ " --epoch-cycles " + to_string(NoximGlobalParams::traffic_epoch_cycles);
+				// Ledger-driven generator (Phase 3). Falls back to the older
+				// candidate-template interface when no ledger is configured.
+				if (NoximGlobalParams::traffic_epoch_ledger[0] != '\0')
+					generator_command += " --ledger " + shellQuote(NoximGlobalParams::traffic_epoch_ledger);
+				else
+					generator_command += " --candidate " + shellQuote(candidate);
 				if (system(generator_command.c_str()) != 0)
 					cout << "Traffic generator failed for epoch " << epoch << endl;
 				if (n->reloadTraffic(epoch_filename))
