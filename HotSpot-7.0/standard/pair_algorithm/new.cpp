@@ -104,6 +104,9 @@ double thermal_overhead_time = 0;
 ofstream mapFile("./mapping/mapFile.txt", std::ios::out | std::ios::trunc);
 ofstream testTraffic("./mapping/test_traffic.txt", std::ios::out | std::ios::trunc);
 ofstream reportValues("./mapping/pair_algorithm_report_values.txt", std::ios::out | std::ios::trunc);
+// Phase 1: machine-readable mapping snapshot consumed by the dynamic epoch
+// traffic regenerator. One "edges" entry is written per emitted traffic row.
+ofstream taskLedger("./mapping/task_ledger.json", std::ios::out | std::ios::trunc);
 
 void pairsAdding(Core &meshCore1, Core &meshCore2)
 {
@@ -1409,6 +1412,15 @@ int main(int argc, char *argv[])
         }
     }
 
+    // --- Phase 1: task ledger header (dynamic epoch traffic regeneration) ---
+    taskLedger << "{\n";
+    taskLedger << "  \"mesh\": {\"gw\": " << Gw << ", \"gl\": " << Gl << ", \"gh\": " << Gh
+               << ", \"nodes_per_layer\": " << (Gw * Gl)
+               << ", \"total_nodes\": " << (Gw * Gl * Gh) << "},\n";
+    taskLedger << "  \"pir_base\": " << PIR << ",\n";
+    taskLedger << "  \"apps\": [\n";
+    bool ledger_first_app = true;
+
     for (int i = 0; i < apps.size(); i++)
     {
         // Iterate through expected task IDs for this app
@@ -1420,6 +1432,25 @@ int main(int argc, char *argv[])
             // Need to correlate edges to these buffer IDs for traffic print
             // Original logic iterated edges and found timestamps.
         }
+
+        // Ledger: physical node assigned to each mapped task of this app
+        std::ostringstream ledger_task_nodes;
+        bool ledger_first_tn = true;
+        for (int t_idx = 0; t_idx < num_tasks; t_idx++)
+        {
+            int buf = cnv_task_buf(apps[i].id, t_idx);
+            if (!task_timestamp.count(buf) || task_timestamp[buf].empty())
+                continue;
+            if (!ledger_first_tn)
+                ledger_task_nodes << ", ";
+            ledger_first_tn = false;
+            ledger_task_nodes << "{\"task\": " << t_idx
+                              << ", \"node\": " << task_timestamp[buf][0][1] << "}";
+        }
+
+        // Ledger: one entry per emitted traffic row (kept in lock-step below)
+        std::ostringstream ledger_edges;
+        bool ledger_first_edge = true;
 
         // Re-implementing traffic print based on edges
         for (int j = 0; j < apps[i].edges.size(); j++)
@@ -1458,6 +1489,22 @@ int main(int argc, char *argv[])
                                             << PIR * apps[i].communicationVolume[j] << " "
                                             << PIR * apps[i].communicationVolume[j] << " "
                                             << v1[k][2] << " " << v1[k][3] << endl;
+
+                                double edge_pir = PIR * apps[i].communicationVolume[j];
+                                int w_on = v1[k][2], w_off = v1[k][3];
+                                if (!ledger_first_edge)
+                                    ledger_edges << ", ";
+                                ledger_first_edge = false;
+                                ledger_edges << "{\"src_task\": " << t1
+                                             << ", \"dst_task\": " << t2
+                                             << ", \"src_node\": " << v1[k][1]
+                                             << ", \"dst_node\": " << v2[l][1]
+                                             << ", \"pir\": " << edge_pir
+                                             << ", \"comm_volume\": " << apps[i].communicationVolume[j]
+                                             << ", \"window_on\": " << w_on
+                                             << ", \"window_off\": " << w_off
+                                             << ", \"expected_packets\": "
+                                             << (edge_pir * (double)(w_off - w_on)) << "}";
                             }
                             break;
                         }
@@ -1465,7 +1512,18 @@ int main(int argc, char *argv[])
                 }
             }
         }
+
+        if (!ledger_first_app)
+            taskLedger << ",\n";
+        ledger_first_app = false;
+        taskLedger << "    {\"id\": " << apps[i].id
+                   << ", \"runtime\": " << apps[i].runtime
+                   << ", \"task_nodes\": [" << ledger_task_nodes.str() << "]"
+                   << ", \"edges\": [" << ledger_edges.str() << "]}";
     }
+
+    taskLedger << "\n  ]\n}\n";
+    taskLedger.close();
     double total_nodes = 0, total_edges = 0;
     for (auto app : apps)
     {
