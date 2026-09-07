@@ -250,6 +250,43 @@ def check_invariants(rows: list[tuple], ledger: dict, status: dict[int, str],
     return errors
 
 
+def load_done_set(path: Path) -> set[int]:
+    """Applications already known to have completed, from every prior epoch.
+
+    This has to be durable rather than re-derived from the ledger: the mapper
+    rewrites the ledger each epoch and drops finished applications from it, so
+    an app that is 'done' becomes invisible to classify_apps() on the next
+    boundary, falls back to 'pending', and gets re-mapped and re-run. Keeping
+    the completed set in its own append-only file is what actually enforces
+    "completed applications are never reactivated".
+    """
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {int(x) for x in data.get("done", [])}
+    except (ValueError, AttributeError) as error:
+        raise ValueError(f"{path}: unreadable completed-app file") from error
+
+
+def save_done_set(path: Path, done: set[int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"done": sorted(done)}, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def read_traffic_rows(path: Path) -> list[tuple]:
     """Parse a Noxim traffic table into (src, dst, pir, por, t_on, t_off)."""
     rows = []
@@ -367,6 +404,9 @@ def main() -> int:
                         help="application XML, required with --mapper")
     parser.add_argument("--epoch-index", type=int,
                         help="epoch number; defaults to the one in --state")
+    parser.add_argument("--done-file", type=Path,
+                        help="durable set of completed applications; defaults "
+                             "to completed_apps.json beside --state")
     args = parser.parse_args()
 
     if args.mapper and not args.graph:
@@ -393,6 +433,16 @@ def main() -> int:
     delivered = delivered_flows(ledger, series, received,
                                 args.done_fraction, args.quiet_epochs)
     status = classify_apps(ledger, delivered, received)
+
+    # Completed applications are sticky. The mapper drops them from the ledger,
+    # so without this they would vanish from `status`, be treated as pending,
+    # and get re-mapped and re-run.
+    done_file = args.done_file or (args.state.parent / "completed_apps.json")
+    known_done = load_done_set(done_file)
+    for app_id in known_done:
+        status[app_id] = "done"
+    known_done |= {app_id for app_id, state in status.items() if state == "done"}
+    save_done_set(done_file, known_done)
 
     epoch_index = (args.epoch_index if args.epoch_index is not None
                    else int(history[-1].get("epoch", len(history))))
