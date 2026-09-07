@@ -109,56 +109,11 @@ bool NoximGlobalTrafficTable::reload(const char *fname)
 	return true;
 }
 
-bool NoximGlobalTrafficTable::writeRuntimeState(const char *fname, int epoch, int cycle) const
+void NoximGlobalTrafficTable::getFlows(vector<NoximCommunication> &out) const
 {
-	ofstream fout(fname, ios::out | ios::trunc);
-	if (!fout.is_open())
-		return false;
-
-	struct SourceState {
-		int first_on = 0;
-		int last_off = 0;
-		bool active = false;
-	};
-	map<int, SourceState> states;
-
-	for (int src = 0; src < hash_traffic_table.size(); src++) {
-		const vector<NoximCommunication> &communications = hash_traffic_table[src];
-		if (communications.empty())
-			continue;
-
-		SourceState state;
-		state.first_on = communications[0].t_on;
-		state.last_off = communications[0].t_off;
-		for (const NoximCommunication &communication : communications) {
-			state.first_on = min(state.first_on, communication.t_on);
-			state.last_off = max(state.last_off, communication.t_off);
-			int period_cycle = communication.t_period > 0 ? cycle % communication.t_period : cycle;
-			if (period_cycle > communication.t_on && period_cycle < communication.t_off)
-				state.active = true;
-		}
-		states[src] = state;
-	}
-
-	fout << "{\n";
-	fout << "  \"epoch\": " << epoch << ",\n";
-	fout << "  \"cycle\": " << cycle << ",\n";
-	fout << "  \"entities\": [\n";
-	bool first = true;
-	for (const auto &entry : states) {
-		const SourceState &state = entry.second;
-		const char *status = state.active ? "active" :
-			(cycle < state.first_on ? "pending" : "completed");
-		if (!first)
-			fout << ",\n";
-		first = false;
-		fout << "    {\"source\": " << entry.first
-			 << ", \"status\": \"" << status << "\", \"first_on\": "
-			 << state.first_on << ", \"last_off\": " << state.last_off << "}";
-	}
-	fout << "\n  ]\n";
-	fout << "}\n";
-	return true;
+	for (unsigned int src = 0; src < hash_traffic_table.size(); src++)
+		for (unsigned int k = 0; k < hash_traffic_table[src].size(); k++)
+			out.push_back(hash_traffic_table[src][k]);
 }
 
 double NoximGlobalTrafficTable::getCumulativePirPor(const int src_id,

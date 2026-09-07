@@ -898,9 +898,48 @@ bool NoximNoC::reloadTraffic(const char *filename)
 	return true;
 }
 
+// Dump observed per-flow delivery at the epoch boundary. This is a raw
+// measurement only: for every (src -> dst) flow in the active traffic table
+// we report how many flits/packets dst has actually received from src and
+// when the last one arrived. The task/dependency interpretation (which app
+// is "done") is done by the external epoch generator that joins this file
+// with mapping/task_ledger.json.
 bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) const
 {
-	return gttable.writeRuntimeState(filename, epoch, cycle);
+	vector<NoximCommunication> flows;
+	gttable.getFlows(flows);
+
+	ofstream fout(filename, ios::out | ios::trunc);
+	if (!fout.is_open())
+		return false;
+
+	fout << "{\n";
+	fout << "  \"epoch\": " << epoch << ",\n";
+	fout << "  \"cycle\": " << cycle << ",\n";
+	fout << "  \"flows\": [\n";
+	bool first = true;
+	for (unsigned int i = 0; i < flows.size(); i++) {
+		const NoximCommunication &c = flows[i];
+		NoximCoord d = id2Coord(c.dst);
+		const NoximStats &st = t[d.x][d.y][d.z]->r->stats;
+		unsigned int received_flits   = st.getReceivedFlitsFromSource(c.src);
+		unsigned int received_packets = st.getReceivedPacketsFromSource(c.src);
+		double last_flit_cycle        = st.getLastFlitCycleFromSource(c.src);
+		if (!first)
+			fout << ",\n";
+		first = false;
+		fout << "    {\"src\": " << c.src
+			 << ", \"dst\": " << c.dst
+			 << ", \"pir\": " << c.pir
+			 << ", \"window_on\": " << c.t_on
+			 << ", \"window_off\": " << c.t_off
+			 << ", \"received_flits\": " << received_flits
+			 << ", \"received_packets\": " << received_packets
+			 << ", \"last_flit_cycle\": " << last_flit_cycle << "}";
+	}
+	fout << "\n  ]\n";
+	fout << "}\n";
+	return true;
 }
 
 void NoximNoC::refreshTrafficSources()

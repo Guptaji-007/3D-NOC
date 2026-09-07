@@ -74,6 +74,13 @@ class NoximStats {
     // Returns the number of received flits from current node
     unsigned int getReceivedFlits();
 
+    // Per-source observed delivery at this node, used by the dynamic epoch
+    // runtime-state dump. Return 0 / -1.0 when nothing has arrived from
+    // src_id yet (no CommHistory entry).
+    unsigned int getReceivedFlitsFromSource(int src_id) const;
+    unsigned int getReceivedPacketsFromSource(int src_id) const;
+    double       getLastFlitCycleFromSource(int src_id) const;
+
     // Returns the number of communications whose destination is the
     // current node
     unsigned int getTotalCommunications();

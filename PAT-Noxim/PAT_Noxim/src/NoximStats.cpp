@@ -257,6 +257,30 @@ unsigned int NoximStats::getReceivedFlits()
     return n;
 }
 
+unsigned int NoximStats::getReceivedFlitsFromSource(int src_id) const
+{
+    for (unsigned int i = 0; i < chist.size(); i++)
+	if (chist[i].src_id == src_id)
+	    return chist[i].total_received_flits;
+    return 0;
+}
+
+unsigned int NoximStats::getReceivedPacketsFromSource(int src_id) const
+{
+    for (unsigned int i = 0; i < chist.size(); i++)
+	if (chist[i].src_id == src_id)
+	    return chist[i].num_tail;
+    return 0;
+}
+
+double NoximStats::getLastFlitCycleFromSource(int src_id) const
+{
+    for (unsigned int i = 0; i < chist.size(); i++)
+	if (chist[i].src_id == src_id)
+	    return chist[i].last_received_flit_time;
+    return -1.0;
+}
+
 unsigned int NoximStats::getTotalCommunications()
 {
     return chist.size();
