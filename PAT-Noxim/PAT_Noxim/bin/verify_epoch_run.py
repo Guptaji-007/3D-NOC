@@ -76,6 +76,7 @@ def main() -> int:
 
     # --- traffic files: shrinking, future-windowed, valid ------------------
     seen_apps_prev = None
+    dropped_apps: set[int] = set()
     last_end = None
     for path in traffics:
         rows = read_traffic(path)
@@ -97,12 +98,13 @@ def main() -> int:
             apps_here |= app_of_flow.get((s, d), set())
         last_end = rows[0][5]
 
-        # completed applications must never come back
+        # completed applications must never come back, in ANY later epoch
+        revived = apps_here & dropped_apps
+        if revived:
+            errs.append(f"{path.name}: apps {sorted(revived)} reappeared "
+                        "after being dropped")
         if seen_apps_prev is not None:
-            revived = apps_here - seen_apps_prev
-            if revived:
-                errs.append(f"{path.name}: apps {sorted(revived)} reappeared "
-                            "after being dropped")
+            dropped_apps |= seen_apps_prev - apps_here
         seen_apps_prev = apps_here
 
         print(f"{path.name}: {len(rows):5d} rows, window [{rows[0][4]}, {rows[0][5]}), "

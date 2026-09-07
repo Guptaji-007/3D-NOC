@@ -90,13 +90,29 @@ def state_history(state_path: Path) -> list[Path]:
     return [path for _, path in sorted(found)]
 
 
-def received_by_flow(state: dict) -> dict[tuple[int, int], int]:
-    """Observed complete packets per (src, dst) at this epoch boundary."""
-    counts: dict[tuple[int, int], int] = {}
-    for flow in state["flows"]:
-        key = (flow["src"], flow["dst"])
-        counts[key] = max(counts.get(key, 0), int(flow["received_packets"]))
-    return counts
+def observed_series(history: list[dict]) -> dict[tuple[int, int], list[int]]:
+    """Per flow, the received-packet counts from snapshots where it appeared.
+
+    A flow disappears from runtime_state as soon as its application is
+    dropped from the traffic table, because Noxim only reports flows that
+    are in the active table. Absence therefore means "no longer measured",
+    NOT "zero received" - conflating the two makes a completed application
+    look unfinished at the next boundary and reactivates it, which shows up
+    as a done/alive oscillation across epochs.
+    """
+    series: dict[tuple[int, int], list[int]] = {}
+    for state in history:
+        for flow in state["flows"]:
+            key = (flow["src"], flow["dst"])
+            series.setdefault(key, []).append(int(flow["received_packets"]))
+    return series
+
+
+def cumulative_received(series: dict[tuple[int, int], list[int]]
+                        ) -> dict[tuple[int, int], int]:
+    """High-water mark per flow. Monotonic by construction, so once a flow
+    passes the delivery threshold it can never fall back below it."""
+    return {key: max(values) for key, values in series.items() if values}
 
 
 # --------------------------------------------------------------------------
@@ -113,26 +129,28 @@ def expected_by_flow(ledger: dict) -> dict[tuple[int, int], float]:
     return expected
 
 
-def delivered_flows(ledger: dict, history: list[dict], done_fraction: float,
+def delivered_flows(ledger: dict, series: dict[tuple[int, int], list[int]],
+                    received: dict[tuple[int, int], int], done_fraction: float,
                     quiet_epochs: int) -> set[tuple[int, int]]:
     """(src, dst) pairs whose traffic is judged complete, from observation only."""
     expected = expected_by_flow(ledger)
-    series = [received_by_flow(state) for state in history]
-    latest = series[-1]
 
     delivered = set()
     for key, want in expected.items():
-        got = latest.get(key, 0)
+        got = received.get(key, 0)
 
-        # rule 1: enough of the expected volume arrived
+        # rule 1: enough of the expected volume arrived (high-water mark, so
+        # this stays true for every later epoch once it becomes true)
         if want > 0 and got >= done_fraction * want:
             delivered.add(key)
             continue
 
-        # rule 2: something arrived, then the count stopped moving
-        if got > 0 and len(series) > quiet_epochs:
-            window = [snapshot.get(key, 0) for snapshot in series[-(quiet_epochs + 1):]]
-            if len(set(window)) == 1:
+        # rule 2: something arrived, then the count stopped moving. Only
+        # snapshots where the flow was actually measured are considered.
+        samples = series.get(key, [])
+        if got > 0 and len(samples) > quiet_epochs:
+            tail = samples[-(quiet_epochs + 1):]
+            if len(set(tail)) == 1:
                 delivered.add(key)
     return delivered
 
@@ -260,8 +278,11 @@ def main() -> int:
         parser.error("--start-cycle must be non-negative")
     end = start + args.epoch_cycles
 
-    delivered = delivered_flows(ledger, history, args.done_fraction, args.quiet_epochs)
-    status = classify_apps(ledger, delivered, received_by_flow(history[-1]))
+    series = observed_series(history)
+    received = cumulative_received(series)
+    delivered = delivered_flows(ledger, series, received,
+                                args.done_fraction, args.quiet_epochs)
+    status = classify_apps(ledger, delivered, received)
     rows = build_rows(ledger, status, start, end)
 
     errors = check_invariants(rows, ledger, status, start, end)
