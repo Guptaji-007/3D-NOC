@@ -546,8 +546,8 @@ void parseCmdLine(int arg_num, char *arg_vet[])
 		    strcpy(NoximGlobalParams::traffic_table_filename,
 			   arg_vet[++i]);
 		} else
-							else if (!strcmp(arg_vet[i], "-traffic_epoch_dir"))
-								strcpy(NoximGlobalParams::traffic_epoch_dir, arg_vet[++i]);
+		    NoximGlobalParams::traffic_distribution =
+			INVALID_TRAFFIC;
 	    } else if (!strcmp(arg_vet[i], "-hs")) {
 		int node = atoi(arg_vet[++i]);
 		double percentage = atof(arg_vet[++i]);
