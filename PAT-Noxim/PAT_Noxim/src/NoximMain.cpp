@@ -68,6 +68,8 @@ char                         NoximGlobalParams::traffic_epoch_dir[256]        = 
 char                         NoximGlobalParams::traffic_epoch_generator[256]  = "generate_epoch_traffic.py";
 char                         NoximGlobalParams::traffic_epoch_candidate[256]  = "";
 char                         NoximGlobalParams::traffic_epoch_ledger[256]     = "";
+char                         NoximGlobalParams::traffic_epoch_mapper[256]     = "";
+char                         NoximGlobalParams::traffic_epoch_graph[256]      = "";
 int                          NoximGlobalParams::stats_warm_up_time            = DEFAULT_STATS_WARM_UP_TIME;
 int                          NoximGlobalParams::rnd_generator_seed            = time(NULL);
 bool                         NoximGlobalParams::detailed                      = DEFAULT_DETAILED;
@@ -199,6 +201,14 @@ int sc_main(int arg_num, char *arg_vet[])
 					generator_command += " --ledger " + shellQuote(NoximGlobalParams::traffic_epoch_ledger);
 				else
 					generator_command += " --candidate " + shellQuote(candidate);
+				// Phase 3b: also re-run the mapper so pending applications are
+				// re-placed into the cores that are actually free right now.
+				if (NoximGlobalParams::traffic_epoch_mapper[0] != '\0' &&
+				    NoximGlobalParams::traffic_epoch_graph[0] != '\0') {
+					generator_command += " --mapper " + shellQuote(NoximGlobalParams::traffic_epoch_mapper)
+						+ " --graph " + shellQuote(NoximGlobalParams::traffic_epoch_graph)
+						+ " --epoch-index " + to_string(epoch);
+				}
 				if (system(generator_command.c_str()) != 0)
 					cout << "Traffic generator failed for epoch " << epoch << endl;
 				if (n->reloadTraffic(epoch_filename))

@@ -1227,6 +1227,147 @@ void free_mesh()
                 }
 }
 
+// ===================== Phase 3b: epoch resume mode =========================
+// The mapper is re-invoked at every epoch boundary with the runtime's view of
+// which applications finished, which are mid-flight, and where the mid-flight
+// ones currently sit. Finished applications release their cores, mid-flight
+// ones are pinned exactly where they were, and everything else is re-mapped
+// into whatever space is genuinely free right now.
+
+bool resume_mode = false;
+int resume_start_cycle = 0;
+int resume_epoch_cycles = 0;
+int resume_epoch_index = 0;
+map<int, string> resume_status;             // app id -> done | running | pending
+map<int, int> resume_placed_epoch;          // app id -> epoch its placement was made
+map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
+
+// Resume file is deliberately line-oriented rather than JSON so the mapper
+// needs no parser. Written by generate_epoch_traffic.py:
+//   S <app_id> <status> <placed_epoch>
+//   P <app_id> <task_index> <flat_node_id>
+bool load_resume(const char *path)
+{
+    ifstream fin(path);
+    if (!fin.is_open())
+    {
+        cerr << "resume: cannot open " << path << endl;
+        return false;
+    }
+
+    string line;
+    while (getline(fin, line))
+    {
+        if (line.empty() || line[0] == '#')
+            continue;
+        istringstream ss(line);
+        string tag;
+        ss >> tag;
+        if (tag == "S")
+        {
+            int id, placed = 0;
+            string status;
+            if (ss >> id >> status)
+            {
+                resume_status[id] = status;
+                resume_placed_epoch[id] = (ss >> placed) ? placed : 0;
+            }
+        }
+        else if (tag == "P")
+        {
+            int id, task, node;
+            if (ss >> id >> task >> node)
+                resume_placement[id][task] = node;
+        }
+    }
+    return true;
+}
+
+// Rebuild the mesh occupancy that the runtime actually observed.
+void apply_resume_state()
+{
+    total_sim_time = resume_start_cycle;
+
+    for (size_t i = 0; i < apps.size(); i++)
+    {
+        int id = apps[i].id;
+        map<int, string>::iterator it = resume_status.find(id);
+        string status = (it == resume_status.end()) ? "pending" : it->second;
+
+        if (status == "done")
+        {
+            // Completed: never emit traffic for it again, and leave its cores free.
+            mapped[i] = true;
+            continue;
+        }
+
+        if (status != "running")
+        {
+            mapped[i] = false; // pending -> eligible for re-mapping
+            continue;
+        }
+
+        map<int, map<int, int>>::iterator pit = resume_placement.find(id);
+        if (pit == resume_placement.end())
+        {
+            // Running but no recorded placement: treat as pending rather than
+            // silently dropping the application.
+            mapped[i] = false;
+            continue;
+        }
+
+        for (map<int, int>::iterator t = pit->second.begin(); t != pit->second.end(); ++t)
+        {
+            int task_idx = t->first;
+            int node = t->second;
+            int z = node / (Gw * Gl);
+            int y = (node - z * Gw * Gl) / Gw;
+            int x = (node - z * Gw * Gl) % Gw;
+            if (x < 0 || x >= Gw || y < 0 || y >= Gl || z < 0 || z >= Gh)
+            {
+                cerr << "resume: app " << id << " task " << task_idx
+                     << " has out-of-range node " << node << endl;
+                continue;
+            }
+
+            Core *c = &mesh[x][y][z];
+            c->task_id_int = cnv_task_buf(id, task_idx);
+            c->isFree = 0;
+            c->num_time_task = 0;
+            c->time_of_death = resume_start_cycle + apps[i].runtime;
+            task_timestamp[c->task_id_int].push_back(
+                {0, node, resume_start_cycle, c->time_of_death});
+        }
+        mapped[i] = true; // pinned: running work is never relocated
+    }
+}
+
+// Unlike pair_algorithm() this never calls free_mesh(): evicting running work
+// would corrupt in-flight transfers. An application that does not fit right
+// now is simply deferred to a later epoch, when more cores have been released.
+void pair_algorithm_resume(double &algo_time)
+{
+    for (size_t i = 0; i < apps.size(); i++)
+    {
+        if (mapped[i])
+            continue;
+
+        s = 0;
+        vector<pair<int, int>> pairs = make_pairs(apps[i]);
+        if (mapping_application(pairs, apps[i].id, apps[i], 0, algo_time))
+        {
+            mapped[i] = true;
+            resume_placed_epoch[apps[i].id] = resume_epoch_index;
+            cout << "Resume-mapped Application " << apps[i].id << endl;
+        }
+        else
+        {
+            cout << "Deferred Application " << apps[i].id << " (no free region)" << endl;
+        }
+    }
+}
+// ==========================================================================
+
 void pair_algorithm(double& algo_time)
 {
     int cnt = 0;
@@ -1384,16 +1525,54 @@ int main(int argc, char *argv[])
     // else
     //     TEMP_THRESHOLD = 5500;
     double algorithm_time_only = 0.0;
-    
+
+    // Phase 3b: <graph.xml> [--resume <file> --start <cycle> --epoch <cycles>
+    //                        --epoch-index <n>]
+    const char *resume_file = NULL;
+    for (int a = 1; a < argc; a++)
+    {
+        if (!strcmp(argv[a], "--resume") && a + 1 < argc)
+        {
+            resume_file = argv[++a];
+            resume_mode = true;
+        }
+        else if (!strcmp(argv[a], "--start") && a + 1 < argc)
+            resume_start_cycle = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--epoch") && a + 1 < argc)
+            resume_epoch_cycles = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--epoch-index") && a + 1 < argc)
+            resume_epoch_index = atoi(argv[++a]);
+    }
+    if (resume_mode)
+    {
+        if (resume_epoch_cycles <= 0)
+        {
+            cerr << "resume: --epoch must be positive" << endl;
+            return 1;
+        }
+        if (!load_resume(resume_file))
+            return 1;
+    }
+
     graphsUpdating(argc, argv);
     initiate();
     loadNodes();
     extra = (Gh % 2 == 0) ? 0 : Gw * Gl;
 
-    thermal_initiation();
-    // auto start = chrono::high_resolution_clock::now();
+    if (resume_mode)
+    {
+        // No thermal pass here: this phase is not thermal-aware, and epoch
+        // regeneration has to be fast enough to run between simulation chunks.
+        apply_resume_state();
+        pair_algorithm_resume(algorithm_time_only);
+    }
+    else
+    {
+        thermal_initiation();
+        // auto start = chrono::high_resolution_clock::now();
 
-    pair_algorithm(algorithm_time_only);
+        pair_algorithm(algorithm_time_only);
+    }
 
     // auto end = chrono::high_resolution_clock::now();
     // chrono::duration<double> diff = end - start;
@@ -1423,6 +1602,16 @@ int main(int argc, char *argv[])
 
     for (int i = 0; i < apps.size(); i++)
     {
+        // A completed application is dropped from both the traffic table and
+        // the ledger. Once done it is never scheduled again, which is what
+        // makes the completed set monotonic across epochs.
+        if (resume_mode)
+        {
+            map<int, string>::iterator st = resume_status.find(apps[i].id);
+            if (st != resume_status.end() && st->second == "done")
+                continue;
+        }
+
         // Iterate through expected task IDs for this app
         int num_tasks = apps[i].tasks.size();
         for (int t_idx = 0; t_idx < num_tasks; t_idx++)
@@ -1485,13 +1674,29 @@ int main(int argc, char *argv[])
                                 edges_on_tsv++;
                             if (v1[k][2] != v1[k][3])
                             {
-                                testTraffic << v1[k][1] << " " << v2[l][1] << " "
-                                            << PIR * apps[i].communicationVolume[j] << " "
-                                            << PIR * apps[i].communicationVolume[j] << " "
-                                            << v1[k][2] << " " << v1[k][3] << endl;
-
                                 double edge_pir = PIR * apps[i].communicationVolume[j];
-                                int w_on = v1[k][2], w_off = v1[k][3];
+
+                                // In resume mode the row is re-armed for the
+                                // coming epoch only; it keeps being re-emitted
+                                // each epoch until the runtime observes that the
+                                // application's full volume has been delivered.
+                                int w_on  = resume_mode ? resume_start_cycle : v1[k][2];
+                                int w_off = resume_mode
+                                    ? (resume_start_cycle + resume_epoch_cycles)
+                                    : v1[k][3];
+
+                                // expected_packets is the application's TOTAL
+                                // communication target, tied to its runtime and
+                                // therefore stable across epochs - not the
+                                // per-epoch slice, which would let a single busy
+                                // epoch look like completion.
+                                double expected_packets = edge_pir * (double)apps[i].runtime;
+
+                                testTraffic << v1[k][1] << " " << v2[l][1] << " "
+                                            << edge_pir << " "
+                                            << edge_pir << " "
+                                            << w_on << " " << w_off << endl;
+
                                 if (!ledger_first_edge)
                                     ledger_edges << ", ";
                                 ledger_first_edge = false;
@@ -1504,7 +1709,7 @@ int main(int argc, char *argv[])
                                              << ", \"window_on\": " << w_on
                                              << ", \"window_off\": " << w_off
                                              << ", \"expected_packets\": "
-                                             << (edge_pir * (double)(w_off - w_on)) << "}";
+                                             << expected_packets << "}";
                             }
                             break;
                         }
@@ -1513,11 +1718,17 @@ int main(int argc, char *argv[])
             }
         }
 
+        // An application deferred for lack of free cores has no placement yet;
+        // leave it out of the ledger and retry it at the next epoch.
+        if (ledger_first_tn)
+            continue;
+
         if (!ledger_first_app)
             taskLedger << ",\n";
         ledger_first_app = false;
         taskLedger << "    {\"id\": " << apps[i].id
                    << ", \"runtime\": " << apps[i].runtime
+                   << ", \"placed_epoch\": " << resume_placed_epoch[apps[i].id]
                    << ", \"task_nodes\": [" << ledger_task_nodes.str() << "]"
                    << ", \"edges\": [" << ledger_edges.str() << "]}";
     }
@@ -1537,6 +1748,8 @@ int main(int argc, char *argv[])
     reportValues << "Avg Edges on tsv: " << edges_on_tsv << endl;
     reportValues << "\nRunning time: " << algorithm_time_only << " seconds" << endl;
 
-    thermal_termination();
+    // Only tear down the thermal model if it was actually initialised.
+    if (!resume_mode)
+        thermal_termination();
     return 0;
 }

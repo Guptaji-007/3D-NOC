@@ -578,6 +578,10 @@ void parseCmdLine(int arg_num, char *arg_vet[])
 		strcpy(NoximGlobalParams::traffic_epoch_candidate, arg_vet[++i]);
 	    else if (!strcmp(arg_vet[i], "-traffic_epoch_ledger"))
 		strcpy(NoximGlobalParams::traffic_epoch_ledger, arg_vet[++i]);
+	    else if (!strcmp(arg_vet[i], "-traffic_epoch_mapper"))
+		strcpy(NoximGlobalParams::traffic_epoch_mapper, arg_vet[++i]);
+	    else if (!strcmp(arg_vet[i], "-traffic_epoch_graph"))
+		strcpy(NoximGlobalParams::traffic_epoch_graph, arg_vet[++i]);
 	    else if(!strcmp(arg_vet[i++],"-throt")){// traffic throttling 
   			if(!strcmp(arg_vet[i],"normal"))           NoximGlobalParams::throt_type = THROT_NORMAL;
 			else if(!strcmp(arg_vet[i],"test")){        

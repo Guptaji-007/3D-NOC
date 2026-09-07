@@ -90,7 +90,27 @@ def state_history(state_path: Path) -> list[Path]:
     return [path for _, path in sorted(found)]
 
 
-def observed_series(history: list[dict]) -> dict[tuple[int, int], list[int]]:
+def flow_placed_epoch(ledger: dict) -> dict[tuple[int, int], int]:
+    """Earliest epoch at which each flow's current placement was made.
+
+    When a pending application is re-mapped it can land on cores freed by an
+    application that already finished, so its (src, dst) key may collide with
+    one that carries a completed delivery history. Delivery observed before
+    the placement was made belongs to the previous occupant and must not be
+    credited to the new one.
+    """
+    placed: dict[tuple[int, int], int] = {}
+    for app in ledger["apps"]:
+        epoch = int(app.get("placed_epoch", 0))
+        for edge in app["edges"]:
+            key = (edge["src_node"], edge["dst_node"])
+            placed[key] = max(placed.get(key, 0), epoch)
+    return placed
+
+
+def observed_series(history: list[dict],
+                    placed: dict[tuple[int, int], int] | None = None
+                    ) -> dict[tuple[int, int], list[int]]:
     """Per flow, the received-packet counts from snapshots where it appeared.
 
     A flow disappears from runtime_state as soon as its application is
@@ -99,11 +119,18 @@ def observed_series(history: list[dict]) -> dict[tuple[int, int], list[int]]:
     NOT "zero received" - conflating the two makes a completed application
     look unfinished at the next boundary and reactivates it, which shows up
     as a done/alive oscillation across epochs.
+
+    Snapshots older than a flow's placement epoch are skipped so a re-mapped
+    application never inherits the previous occupant's delivery history.
     """
+    placed = placed or {}
     series: dict[tuple[int, int], list[int]] = {}
     for state in history:
+        epoch = int(state.get("epoch", 0))
         for flow in state["flows"]:
             key = (flow["src"], flow["dst"])
+            if epoch < placed.get(key, 0):
+                continue
             series.setdefault(key, []).append(int(flow["received_packets"]))
     return series
 
@@ -223,6 +250,77 @@ def check_invariants(rows: list[tuple], ledger: dict, status: dict[int, str],
     return errors
 
 
+def read_traffic_rows(path: Path) -> list[tuple]:
+    """Parse a Noxim traffic table into (src, dst, pir, por, t_on, t_off)."""
+    rows = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("%"):
+            continue
+        fields = line.split()
+        if len(fields) < 6:
+            raise ValueError(f"{path}:{number}: expected at least 6 fields")
+        try:
+            rows.append((int(fields[0]), int(fields[1]),
+                         float(fields[2]), float(fields[3]),
+                         int(fields[4]), int(fields[5])))
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: invalid traffic record") from error
+    if not rows:
+        raise ValueError(f"{path}: traffic table is empty")
+    return rows
+
+
+def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
+                      epoch_index: int) -> None:
+    """Line-oriented handoff to the mapper's --resume mode.
+
+        S <app_id> <status> <placed_epoch>
+        P <app_id> <task_index> <flat_node_id>
+
+    Placements are emitted only for running applications: those are pinned
+    exactly where they are so in-flight transfers are never disturbed. Done
+    applications release their cores, pending ones are re-mapped freely.
+    """
+    placed_of = {int(a["id"]): int(a.get("placed_epoch", 0)) for a in ledger["apps"]}
+    nodes_of = {int(a["id"]): a.get("task_nodes", []) for a in ledger["apps"]}
+
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(f"# epoch {epoch_index}\n")
+        for app_id in sorted(status):
+            handle.write(f"S {app_id} {status[app_id]} {placed_of.get(app_id, 0)}\n")
+        for app_id in sorted(status):
+            if status[app_id] != "running":
+                continue
+            for entry in nodes_of.get(app_id, []):
+                handle.write(f"P {app_id} {entry['task']} {entry['node']}\n")
+
+
+def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
+               epoch_cycles: int, epoch_index: int) -> Path:
+    """Re-run the mapper in resume mode; returns its traffic output path.
+
+    The mapper writes ./mapping/{test_traffic.txt,task_ledger.json} relative
+    to its own directory, so it is invoked with that as the working dir.
+    """
+    import subprocess
+
+    workdir = mapper.resolve().parent
+    command = [str(mapper.resolve()), str(graph.resolve()),
+               "--resume", str(resume_file.resolve()),
+               "--start", str(start),
+               "--epoch", str(epoch_cycles),
+               "--epoch-index", str(epoch_index)]
+    result = subprocess.run(command, cwd=workdir, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"mapper failed ({result.returncode}): {result.stderr.strip()[:400]}")
+    produced = workdir / "mapping" / "test_traffic.txt"
+    if not produced.is_file():
+        raise RuntimeError(f"mapper produced no {produced}")
+    return produced
+
+
 def write_atomic(path: Path, rows: list[tuple]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
@@ -261,7 +359,18 @@ def main() -> int:
                         help="delivered when the count is unchanged this many epochs")
     parser.add_argument("--report", type=Path,
                         help="optional JSON dump of per-app status")
+    parser.add_argument("--mapper", type=Path,
+                        help="path to new_program; when given, the mapper is "
+                             "re-run in --resume mode instead of merely "
+                             "filtering the existing placement")
+    parser.add_argument("--graph", type=Path,
+                        help="application XML, required with --mapper")
+    parser.add_argument("--epoch-index", type=int,
+                        help="epoch number; defaults to the one in --state")
     args = parser.parse_args()
+
+    if args.mapper and not args.graph:
+        parser.error("--graph is required when --mapper is given")
 
     if args.epoch_cycles <= 0:
         parser.error("--epoch-cycles must be positive")
@@ -278,26 +387,72 @@ def main() -> int:
         parser.error("--start-cycle must be non-negative")
     end = start + args.epoch_cycles
 
-    series = observed_series(history)
+    placed = flow_placed_epoch(ledger)
+    series = observed_series(history, placed)
     received = cumulative_received(series)
     delivered = delivered_flows(ledger, series, received,
                                 args.done_fraction, args.quiet_epochs)
     status = classify_apps(ledger, delivered, received)
-    rows = build_rows(ledger, status, start, end)
 
-    errors = check_invariants(rows, ledger, status, start, end)
-    if errors:
-        for error in errors:
-            print(f"generate_epoch_traffic: {error}", file=sys.stderr)
-        return 1
-
-    write_atomic(args.output, rows)
-
+    epoch_index = (args.epoch_index if args.epoch_index is not None
+                   else int(history[-1].get("epoch", len(history))))
     tally = {name: sum(1 for s in status.values() if s == name)
              for name in ("done", "running", "pending")}
-    print(f"generated {args.output}: {len(rows)} rows for cycles [{start}, {end}) | "
-          f"apps done={tally['done']} running={tally['running']} "
-          f"pending={tally['pending']} | flows delivered={len(delivered)}")
+
+    if args.mapper:
+        # Phase 3b: hand the observed state back to the mapper so pending
+        # applications are re-placed into the cores that are genuinely free.
+        if all(state == "done" for state in status.values()):
+            print("generate_epoch_traffic: every application is complete",
+                  file=sys.stderr)
+            return 1
+
+        resume_file = args.output.parent / f"resume_epoch_{epoch_index:03d}.txt"
+        resume_file.parent.mkdir(parents=True, exist_ok=True)
+        write_resume_file(resume_file, ledger, status, epoch_index)
+
+        try:
+            produced = run_mapper(args.mapper, args.graph, resume_file,
+                                  start, args.epoch_cycles, epoch_index)
+        except RuntimeError as error:
+            print(f"generate_epoch_traffic: {error}", file=sys.stderr)
+            return 1
+
+        rows = [(s, d, pir, por, on, off, -1)
+                for s, d, pir, por, on, off in read_traffic_rows(produced)]
+        errors = check_invariants(rows, ledger, {}, start, end)
+        if errors:
+            for error in errors:
+                print(f"generate_epoch_traffic: {error}", file=sys.stderr)
+            return 1
+
+        write_atomic(args.output, rows)
+
+        # Adopt the mapper's refreshed ledger so the next epoch sees the new
+        # placements (and the new placed_epoch stamps).
+        new_ledger = args.mapper.resolve().parent / "mapping" / "task_ledger.json"
+        if new_ledger.is_file():
+            args.ledger.write_text(new_ledger.read_text(), encoding="utf-8")
+
+        print(f"generated {args.output}: {len(rows)} rows for cycles "
+              f"[{start}, {end}) | apps done={tally['done']} "
+              f"running={tally['running']} pending={tally['pending']} | "
+              f"remapped via {args.mapper.name}")
+    else:
+        rows = build_rows(ledger, status, start, end)
+
+        errors = check_invariants(rows, ledger, status, start, end)
+        if errors:
+            for error in errors:
+                print(f"generate_epoch_traffic: {error}", file=sys.stderr)
+            return 1
+
+        write_atomic(args.output, rows)
+
+        print(f"generated {args.output}: {len(rows)} rows for cycles "
+              f"[{start}, {end}) | apps done={tally['done']} "
+              f"running={tally['running']} pending={tally['pending']} | "
+              f"flows delivered={len(delivered)}")
 
     if args.report:
         with args.report.open("w", encoding="utf-8") as handle:

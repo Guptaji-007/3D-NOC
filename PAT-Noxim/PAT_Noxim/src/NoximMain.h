@@ -47,6 +47,8 @@ struct NoximGlobalParams {
 	static char                         traffic_epoch_generator[256];
 	static char                         traffic_epoch_candidate[256];
 	static char                         traffic_epoch_ledger[256];
+	static char                         traffic_epoch_mapper[256];
+	static char                         traffic_epoch_graph[256];
     static int                          stats_warm_up_time;
     static int                          rnd_generator_seed;
     static bool                         detailed;
