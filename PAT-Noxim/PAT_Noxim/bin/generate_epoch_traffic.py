@@ -42,6 +42,14 @@ def read_state(path: Path) -> tuple[int, set[int]]:
     return cycle, completed
 
 
+def read_completed_history(state_path: Path) -> set[int]:
+    completed = set()
+    for history_path in state_path.parent.glob("runtime_state_epoch_*.json"):
+        _, history_completed = read_state(history_path)
+        completed.update(history_completed)
+    return completed
+
+
 def read_traffic(path: Path) -> list[TrafficRecord]:
     records = []
     with path.open(encoding="utf-8") as traffic_file:
@@ -106,6 +114,7 @@ def main() -> int:
         parser.error("--epoch-cycles must be positive")
 
     state_cycle, completed_sources = read_state(args.state)
+    completed_sources.update(read_completed_history(args.state))
     start_cycle = state_cycle if args.start_cycle is None else args.start_cycle
     if start_cycle < 0:
         parser.error("--start-cycle must be non-negative")
