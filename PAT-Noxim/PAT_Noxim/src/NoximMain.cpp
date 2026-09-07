@@ -21,6 +21,18 @@
 
 using namespace std;
 
+static string shellQuote(const char *value)
+{
+	string quoted = "'";
+	for (const char *cursor = value; *cursor; ++cursor) {
+		if (*cursor == '\'')
+			quoted += "'\\''";
+		else
+			quoted += *cursor;
+	}
+	return quoted + "'";
+}
+
 // need to be globally visible to allow "-volume" simulation stop
 unsigned int drained_volume;
 // Log file stream
@@ -53,6 +65,8 @@ char                         NoximGlobalParams::traffic_table_filename[128]   = 
 int                          NoximGlobalParams::simulation_time               = DEFAULT_SIMULATION_TIME;
 int                          NoximGlobalParams::traffic_epoch_cycles          = 0;
 char                         NoximGlobalParams::traffic_epoch_dir[256]        = "";
+char                         NoximGlobalParams::traffic_epoch_generator[256]  = "generate_epoch_traffic.py";
+char                         NoximGlobalParams::traffic_epoch_candidate[256]  = "";
 int                          NoximGlobalParams::stats_warm_up_time            = DEFAULT_STATS_WARM_UP_TIME;
 int                          NoximGlobalParams::rnd_generator_seed            = time(NULL);
 bool                         NoximGlobalParams::detailed                      = DEFAULT_DETAILED;
@@ -171,6 +185,16 @@ int sc_main(int arg_num, char *arg_vet[])
 					NoximGlobalParams::traffic_epoch_dir, epoch);
 				if (!n->writeRuntimeState(state_filename, epoch, getCurrentCycleNum()))
 					cout << "Could not write runtime state " << state_filename << endl;
+				const char *candidate = NoximGlobalParams::traffic_epoch_candidate[0] != '\0'
+					? NoximGlobalParams::traffic_epoch_candidate
+					: NoximGlobalParams::traffic_table_filename;
+				string generator_command = "python3 " + shellQuote(NoximGlobalParams::traffic_epoch_generator)
+					+ " --state " + shellQuote(state_filename)
+					+ " --candidate " + shellQuote(candidate)
+					+ " --output " + shellQuote(epoch_filename)
+					+ " --epoch-cycles " + to_string(NoximGlobalParams::traffic_epoch_cycles);
+				if (system(generator_command.c_str()) != 0)
+					cout << "Traffic generator failed for epoch " << epoch << endl;
 				if (n->reloadTraffic(epoch_filename))
 					cout << "Reloaded traffic epoch " << epoch << " at cycle "
 					     << getCurrentCycleNum() << endl;
