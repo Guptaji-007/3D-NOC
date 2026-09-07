@@ -898,6 +898,11 @@ bool NoximNoC::reloadTraffic(const char *filename)
 	return true;
 }
 
+bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) const
+{
+	return gttable.writeRuntimeState(filename, epoch, cycle);
+}
+
 void NoximNoC::refreshTrafficSources()
 {
 	for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)

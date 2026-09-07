@@ -215,6 +215,7 @@ SC_MODULE(NoximNoC)
     NoximTile *searchNode(const int id) const;
 	bool EmergencyDecision();
 	bool reloadTraffic(const char *filename);
+	bool writeRuntimeState(const char *filename, int epoch, int cycle) const;
 	void refreshTrafficSources();
 
   private:

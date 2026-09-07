@@ -37,6 +37,7 @@ class NoximGlobalTrafficTable {
     // Load traffic table from file. Returns true if ok, false otherwise
     bool load(const char *fname);
     bool reload(const char *fname);
+    bool writeRuntimeState(const char *fname, int epoch, int cycle) const;
 
     // Returns the cumulative pir por along with a vector of pairs. The
     // first component of the pair is the destination. The second

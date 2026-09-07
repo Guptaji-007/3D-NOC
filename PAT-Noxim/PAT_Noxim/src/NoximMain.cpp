@@ -164,8 +164,13 @@ int sc_main(int arg_num, char *arg_vet[])
 
 			if (getCurrentCycleNum() < target_cycle) {
 				char epoch_filename[512];
+				char state_filename[512];
 				snprintf(epoch_filename, sizeof(epoch_filename), "%s/traffic_epoch_%03d.txt",
 					NoximGlobalParams::traffic_epoch_dir, ++epoch);
+				snprintf(state_filename, sizeof(state_filename), "%s/runtime_state_epoch_%03d.json",
+					NoximGlobalParams::traffic_epoch_dir, epoch);
+				if (!n->writeRuntimeState(state_filename, epoch, getCurrentCycleNum()))
+					cout << "Could not write runtime state " << state_filename << endl;
 				if (n->reloadTraffic(epoch_filename))
 					cout << "Reloaded traffic epoch " << epoch << " at cycle "
 					     << getCurrentCycleNum() << endl;
