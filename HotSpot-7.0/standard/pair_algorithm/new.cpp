@@ -1240,6 +1240,7 @@ int resume_epoch_cycles = 0;
 int resume_epoch_index = 0;
 map<int, string> resume_status;             // app id -> done | running | pending
 map<int, int> resume_placed_epoch;          // app id -> epoch its placement was made
+map<int, int> resume_remaining;             // app id -> leftover injection budget
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
@@ -1265,12 +1266,13 @@ bool load_resume(const char *path)
         ss >> tag;
         if (tag == "S")
         {
-            int id, placed = 0;
+            int id, placed = 0, remaining = 0;
             string status;
             if (ss >> id >> status)
             {
                 resume_status[id] = status;
                 resume_placed_epoch[id] = (ss >> placed) ? placed : 0;
+                resume_remaining[id] = (ss >> remaining) ? remaining : 0;
             }
         }
         else if (tag == "P")
@@ -1686,13 +1688,22 @@ int main(int argc, char *argv[])
                             {
                                 double edge_pir = PIR * apps[i].communicationVolume[j];
 
-                                // In resume mode the row is re-armed for the
-                                // coming epoch only; it keeps being re-emitted
-                                // each epoch until the runtime observes that the
-                                // application's full volume has been delivered.
+                                // In resume mode the row is armed for this
+                                // application's remaining injection budget,
+                                // which the generator caps so that the total
+                                // armed time across the run never exceeds the
+                                // application's runtime. Without that cap an
+                                // application whose delivery target is never
+                                // reached would be re-armed every epoch and
+                                // re-inject its traffic indefinitely.
+                                int budget = resume_epoch_cycles;
+                                map<int, int>::iterator rit = resume_remaining.find(apps[i].id);
+                                if (rit != resume_remaining.end() && rit->second > 0)
+                                    budget = rit->second;
+
                                 int w_on  = resume_mode ? resume_start_cycle : v1[k][2];
                                 int w_off = resume_mode
-                                    ? (resume_start_cycle + resume_epoch_cycles)
+                                    ? (resume_start_cycle + budget)
                                     : v1[k][3];
 
                                 // expected_packets is the application's TOTAL

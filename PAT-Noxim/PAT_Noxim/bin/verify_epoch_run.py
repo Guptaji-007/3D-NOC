@@ -28,7 +28,14 @@ def numbered(paths, pattern):
 
 
 def read_traffic(path: Path):
-    rows = []
+    """Returns (rows, periodic_rows).
+
+    A row with a 7th field sets t_period, and Noxim evaluates rows as
+    `cycle % t_period` inside (t_on, t_off) - so an explicit t_period makes
+    the row fire again every period for the rest of the run instead of once.
+    That silently multiplies injected traffic, so it is reported.
+    """
+    rows, periodic = [], 0
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("%"):
@@ -36,7 +43,9 @@ def read_traffic(path: Path):
         f = line.split()
         rows.append((int(f[0]), int(f[1]), float(f[2]), float(f[3]),
                      int(f[4]), int(f[5])))
-    return rows
+        if len(f) >= 7 and int(f[6]) > 0:
+            periodic += 1
+    return rows, periodic
 
 
 def main() -> int:
@@ -79,10 +88,14 @@ def main() -> int:
     dropped_apps: set[int] = set()
     last_end = None
     for path in traffics:
-        rows = read_traffic(path)
+        rows, periodic = read_traffic(path)
         if not rows:
             errs.append(f"{path.name}: empty traffic file")
             continue
+        if periodic:
+            errs.append(f"{path.name}: {periodic} rows carry an explicit "
+                        "t_period and will re-fire every period, inflating "
+                        "injected traffic (emit 6 fields, not 7)")
 
         apps_here = set()
         for i, (s, d, pir, por, on, off) in enumerate(rows):
