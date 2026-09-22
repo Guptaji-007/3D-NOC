@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import Checker, load_json, read_traffic  # noqa: E402
 
-DEFAULT = Path(__file__).resolve().parents[3] / "HotSpot-7.0/standard/pair_algorithm/mapping"
+DEFAULT = Path(__file__).resolve().parents[4] / "HotSpot-7.0/standard/pair_algorithm/mapping"
 
 
 def main() -> int:

@@ -24,6 +24,8 @@ echo "STAGE 3 — Generator decision logic (unit tests, no simulation needed)"
 echo "========================================================================"
 python3 "$BIN/test_generator_correctness.py" || fail=1
 
+python3 "$T/test_stage3b_resume_mapper.py" || fail=1
+
 python3 "$T/test_stage4_handoff.py"      --bin-dir "$BIN"        || fail=1
 python3 "$T/test_stage5_endtoend.py"     --bin-dir "$BIN"        || fail=1
 
