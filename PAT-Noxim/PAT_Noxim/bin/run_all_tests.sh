@@ -16,6 +16,7 @@ cd "$BIN" || exit 1
 
 python3 "$T/test_stage1_mapping.py"      --mapping-dir "$MAPDIR" || fail=1
 python3 "$T/test_stage2_measurement.py"  --bin-dir "$BIN"        || fail=1
+python3 "$T/test_stage2b_groundtruth.py" --bin-dir "$BIN"        || fail=1
 
 echo
 echo "========================================================================"
