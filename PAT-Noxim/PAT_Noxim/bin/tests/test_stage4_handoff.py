@@ -18,14 +18,15 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import Checker, RESUME_RE, load_json, numbered, read_resume  # noqa: E402
+from common import (Checker, RESUME_RE, default_bin_dir,  # noqa: E402
+                    load_json, numbered, read_resume)
 
 VALID = {"done", "running", "pending"}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin-dir", type=Path, default=Path("."))
+    ap.add_argument("--bin-dir", type=Path, default=default_bin_dir())
     args = ap.parse_args()
 
     bd = args.bin_dir.resolve()

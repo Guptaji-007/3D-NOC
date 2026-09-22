@@ -107,3 +107,16 @@ def read_resume(path: Path) -> tuple[dict[int, dict], dict[int, dict[int, int]]]
 
 def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def default_bin_dir() -> Path:
+    """Locate the noxim bin directory regardless of where the test is invoked.
+
+    Running `python3 tests/test_x.py` from inside tests/ would otherwise look
+    for epoch_traffic/ in the wrong place and report a misleading SKIP.
+    """
+    here = Path.cwd()
+    for candidate in (here, here.parent, Path(__file__).resolve().parent.parent):
+        if (candidate / "epoch_traffic").is_dir() or (candidate / "traffic_pair.txt").is_file():
+            return candidate
+    return here

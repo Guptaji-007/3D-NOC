@@ -15,15 +15,15 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (Checker, STATE_RE, TRAFFIC_RE, load_json,  # noqa: E402
-                    numbered, read_traffic)
+from common import (Checker, STATE_RE, TRAFFIC_RE, default_bin_dir,  # noqa: E402
+                    load_json, numbered, read_traffic)
 
 MIN_FLITS_PER_PACKET = 1  # a packet is at least one flit
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin-dir", type=Path, default=Path("."))
+    ap.add_argument("--bin-dir", type=Path, default=default_bin_dir())
     ap.add_argument("--initial", type=Path, default=None,
                     help="initial traffic table (default: <bin-dir>/traffic_pair.txt)")
     args = ap.parse_args()
