@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""STAGE 5 - whole-run invariants across every generated traffic table.
+
+These are the properties that can only be judged by looking at the entire
+sequence of epochs together: work is never repeated, time never rewinds, and
+total injected traffic stays bounded by what the workload actually contains.
+
+    python3 test_stage5_endtoend.py [--bin-dir .]
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (Checker, RESUME_RE, TRAFFIC_RE, load_json,  # noqa: E402
+                    numbered, read_resume, read_traffic)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin-dir", type=Path, default=Path("."))
+    args = ap.parse_args()
+
+    bd = args.bin_dir.resolve()
+    epoch_dir = bd / "epoch_traffic"
+
+    c = Checker("STAGE 5", "Whole-run invariants across all generated tables")
+    traffics = numbered(str(epoch_dir / "traffic_epoch_*.txt"), TRAFFIC_RE)
+    if not traffics:
+        c.skip(f"no traffic_epoch_*.txt in {epoch_dir}")
+        return c.report()
+
+    ledger_path = bd / "task_ledger.json"
+    total_nodes = None
+    if ledger_path.is_file():
+        total_nodes = load_json(ledger_path).get("mesh", {}).get("total_nodes")
+
+    tables = [(n, p, read_traffic(p)) for n, p in traffics]
+
+    # --- per-table validity ----------------------------------------------
+    empty = [p.name for _, p, rows in tables if not rows]
+    c.check("S5.1", "no generated traffic table is empty",
+            not empty, f"empty: {empty[:5]}")
+
+    seven = [(p.name, sum(1 for r in rows if r["nfields"] >= 7))
+             for _, p, rows in tables if any(r["nfields"] >= 7 for r in rows)]
+    c.check("S5.2", "no generated row carries an explicit t_period",
+            not seven, f"{seven[:5]}")
+
+    bad_rate = [(p.name, r["line"]) for _, p, rows in tables for r in rows
+                if not (0.0 < r["pir"] <= 1.0 and 0.0 < r["por"] <= 1.0)]
+    c.check("S5.3", "all PIR/POR in (0,1] in every generated table",
+            not bad_rate, f"{bad_rate[:5]}")
+
+    bad_win = [(p.name, r["line"]) for _, p, rows in tables for r in rows
+               if not r["on"] < r["off"]]
+    c.check("S5.4", "all generated windows have positive length",
+            not bad_win, f"{bad_win[:5]}")
+
+    if total_nodes:
+        bad_node = [(p.name, r["line"]) for _, p, rows in tables for r in rows
+                    if not (0 <= r["src"] < total_nodes and 0 <= r["dst"] < total_nodes)]
+        c.check("S5.5", f"all node IDs within [0,{total_nodes}) in every table",
+                not bad_node, f"{bad_node[:5]}")
+
+    # --- time never rewinds ----------------------------------------------
+    rewind = []
+    prev_end = None
+    for _, p, rows in tables:
+        start = min(r["on"] for r in rows)
+        if prev_end is not None and start < prev_end - 1:
+            rewind.append(f"{p.name}: starts at {start}, previous table ended {prev_end}")
+        prev_end = max(r["off"] for r in rows)
+    c.check("S5.6", "each table's window starts at or after the previous one ended",
+            not rewind, "\n".join(rewind[:5]))
+
+    starts = [min(r["on"] for r in rows) for _, _, rows in tables]
+    c.check("S5.7", "epoch start cycles are non-decreasing",
+            all(b >= a for a, b in zip(starts, starts[1:])), f"starts: {starts[:10]}")
+
+    # --- no finished work reappears --------------------------------------
+    # Map each flow to the owning application via the resume handoffs when
+    # available; otherwise fall back to flow-level revival detection.
+    resumes = dict((n, p) for n, p in numbered(str(epoch_dir / "resume_epoch_*.txt"), RESUME_RE))
+    if resumes:
+        done_by_epoch = {}
+        for n, p in sorted(resumes.items()):
+            status, _ = read_resume(p)
+            done_by_epoch[n] = {a for a, s in status.items() if s["status"] == "done"}
+        cumulative = set()
+        shrink = []
+        for n in sorted(done_by_epoch):
+            if not cumulative <= done_by_epoch[n]:
+                shrink.append(f"epoch {n}: lost {sorted(cumulative - done_by_epoch[n])[:5]}")
+            cumulative |= done_by_epoch[n]
+        c.check("S5.8", "the set of finished applications only ever grows",
+                not shrink, "\n".join(shrink[:5]))
+    else:
+        c.check("S5.8", "(skipped: no resume files to map flows to applications)", True)
+
+    # flow-level: a flow that disappeared from the schedule must not come back.
+    # The sequence MUST start at the initial table - a flow dropped between the
+    # initial schedule and the first generated one is still a drop, and missing
+    # that was a real defect caught by mutation testing.
+    initial = bd / "traffic_pair.txt"
+    sequence: list[tuple[str, set]] = []
+    if initial.is_file():
+        sequence.append((initial.name, {(r["src"], r["dst"]) for r in read_traffic(initial)}))
+    sequence += [(p.name, {(r["src"], r["dst"]) for r in rows}) for _, p, rows in tables]
+
+    dropped: set = set()
+    revived: list[str] = []
+    prev = None
+    for name, s in sequence:
+        if prev is not None:
+            dropped |= (prev - s)
+        back = s & dropped
+        if back:
+            revived.append(f"{name}: {len(back)} previously-dropped flows returned, "
+                           f"e.g. {sorted(back)[:3]}")
+        prev = s
+    c.check("S5.9", "a flow removed from the schedule never returns",
+            not revived, "\n".join(revived[:5]))
+
+    # --- injection budget bounded ----------------------------------------
+    done_file = epoch_dir / "completed_apps.json"
+    if done_file.is_file() and ledger_path.is_file():
+        st = load_json(done_file)
+        armed = {int(k): int(v) for k, v in st.get("armed", {}).items()}
+        runtimes = {int(a["id"]): int(a["runtime"])
+                    for a in load_json(ledger_path).get("apps", [])}
+        over = [f"app {a}: armed {v} > runtime {runtimes[a]}"
+                for a, v in armed.items() if a in runtimes and v > runtimes[a]]
+        c.check("S5.10", "no application was armed for longer than its own runtime",
+                not over, "\n".join(over[:5]))
+        c.check("S5.11", "completed_apps.json carries a done list",
+                isinstance(st.get("done"), list), f"keys={list(st)}")
+        print(f"\n  summary: {len(tables)} generated tables, "
+              f"{len(st.get('done', []))} applications completed, "
+              f"{len(armed)} with recorded injection budget")
+    else:
+        c.check("S5.10", "(skipped: completed_apps.json or ledger not present)", True)
+        print(f"\n  summary: {len(tables)} generated tables")
+
+    return c.report()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
