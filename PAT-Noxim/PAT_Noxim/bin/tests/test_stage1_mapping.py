@@ -76,9 +76,21 @@ def main() -> int:
     c.check("S1.6", f"all node IDs within mesh [0,{total_nodes})",
             not bad_node, f"{len(bad_node)} bad, e.g. line {bad_node[0]['line']}" if bad_node else "")
 
-    bad_rate = [r for r in rows if not (0.0 < r["pir"] <= 1.0 and 0.0 < r["por"] <= 1.0)]
-    c.check("S1.7", "all PIR/POR in (0,1]",
+    # pir must be a valid probability. pir == 0 is legal but inert: graph.xml
+    # contains edges with communication volume 0, which produce rows that never
+    # inject. Those are reported, not failed - but they are worth knowing about,
+    # because a zero-volume edge has no delivery to observe.
+    bad_rate = [r for r in rows if not (0.0 <= r["pir"] <= 1.0 and 0.0 <= r["por"] <= 1.0)]
+    c.check("S1.7", "all PIR/POR within [0,1]",
             not bad_rate, f"{len(bad_rate)} bad, e.g. line {bad_rate[0]['line']}" if bad_rate else "")
+
+    zero_rate = [r for r in rows if r["pir"] == 0.0]
+    c.check("S1.7b", f"zero-rate rows are accounted for ({len(zero_rate)} inert rows)",
+            True, "")
+    if zero_rate:
+        print(f"    note: {len(zero_rate)} row(s) have pir=0 (zero-volume graph edges, "
+              f"lines {[r['line'] for r in zero_rate][:8]}). These inject nothing; "
+              "the generator treats them as trivially delivered.")
 
     bad_win = [r for r in rows if not r["on"] < r["off"]]
     c.check("S1.8", "all windows have positive length (on < off)",

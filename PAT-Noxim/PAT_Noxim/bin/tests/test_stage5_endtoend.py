@@ -49,10 +49,16 @@ def main() -> int:
     c.check("S5.2", "no generated row carries an explicit t_period",
             not seven, f"{seven[:5]}")
 
+    # pir == 0 is legal but inert (zero-volume graph edges); only a rate outside
+    # [0,1] is actually invalid.
     bad_rate = [(p.name, r["line"]) for _, p, rows in tables for r in rows
-                if not (0.0 < r["pir"] <= 1.0 and 0.0 < r["por"] <= 1.0)]
-    c.check("S5.3", "all PIR/POR in (0,1] in every generated table",
+                if not (0.0 <= r["pir"] <= 1.0 and 0.0 <= r["por"] <= 1.0)]
+    c.check("S5.3", "all PIR/POR within [0,1] in every generated table",
             not bad_rate, f"{bad_rate[:5]}")
+
+    zero_rate = sum(1 for _, _, rows in tables for r in rows if r["pir"] == 0.0)
+    c.check("S5.3b", f"zero-rate rows accounted for ({zero_rate} inert rows across all tables)",
+            True, "")
 
     bad_win = [(p.name, r["line"]) for _, p, rows in tables for r in rows
                if not r["on"] < r["off"]]

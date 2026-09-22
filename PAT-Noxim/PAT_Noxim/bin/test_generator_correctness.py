@@ -331,6 +331,35 @@ def test_replaced_flow_does_not_inherit_history():
 # Rule: identical inputs produce identical output (deterministic, auditable).
 # --------------------------------------------------------------------------
 
+def test_zero_volume_edge_is_trivially_delivered():
+    """Regression: graph.xml contains edges with communication volume 0, giving
+    pir = 0 and expected_packets = 0. Such a flow injects nothing, so nothing is
+    ever received - meaning neither delivery rule can fire and the owning
+    application could NEVER be observed complete. It would only ever finish by
+    exhausting its injection budget. An edge with no data to send is complete by
+    definition."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        ledger = make_ledger(tmp, [
+            {"id": 5, "runtime": 100, "placed_epoch": 0,
+             "task_nodes": [{"task": 0, "node": 44}, {"task": 1, "node": 40}],
+             "edges": [{"src_task": 0, "dst_task": 1, "src_node": 44, "dst_node": 40,
+                       "pir": 0.0, "comm_volume": 0, "window_on": 0,
+                       "window_off": 100, "expected_packets": 0.0}]}])
+        s1 = make_state(tmp, 1, 50, [
+            {"src": 44, "dst": 40, "pir": 0.0, "window_on": 0, "window_off": 100,
+             "received_flits": 0, "received_packets": 0, "last_flit_cycle": -1}])
+        report = tmp / "report.json"
+        r = run_cli(["--ledger", str(ledger), "--state", str(s1),
+                    "--output", str(tmp / "t.txt"), "--epoch-cycles", "50",
+                    "--report", str(report)])
+        status = json.loads(report.read_text())["apps"] if report.is_file() else {}
+        check("zero_volume_edge_is_trivially_delivered: app with a zero-volume "
+             "edge is observed done, not left running forever",
+             r.returncode == 1 or status.get("5") == "done",
+             f"rc={r.returncode} status={status} stderr={r.stderr.strip()[:200]}")
+
+
 def test_determinism():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)

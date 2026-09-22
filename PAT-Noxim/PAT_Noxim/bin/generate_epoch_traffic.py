@@ -166,6 +166,17 @@ def delivered_flows(ledger: dict, series: dict[tuple[int, int], list[int]],
     for key, want in expected.items():
         got = received.get(key, 0)
 
+        # rule 0: an edge with no data to send is complete by definition.
+        # graph.xml genuinely contains edges with communication volume 0, which
+        # give pir = 0 and expected_packets = 0. Without this case neither rule
+        # below can ever fire for such a flow (rule 1 needs want > 0, rule 2
+        # needs got > 0 but nothing is ever injected), so its application could
+        # never be *observed* complete - it could only time out by exhausting
+        # its injection budget.
+        if want <= 0:
+            delivered.add(key)
+            continue
+
         # rule 1: enough of the expected volume arrived (high-water mark, so
         # this stays true for every later epoch once it becomes true)
         if want > 0 and got >= done_fraction * want:
