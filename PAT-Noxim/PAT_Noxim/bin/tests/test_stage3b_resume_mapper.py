@@ -129,14 +129,39 @@ def main() -> int:
                       f"({len(done_ids)} marked done)",
                 not leaked, f"still present: {leaked[:10]}")
 
-        done_nodes = {int(t["node"]) for i in done_ids for t in by_id[i]["task_nodes"]}
-        emitted_nodes = {r["src"] for r in rows} | {r["dst"] for r in rows}
-        # a finished app's cores may be REUSED, but its own rows must be gone
+        # A finished application's CORES may legitimately be reused: it released
+        # them, and a pending application can be re-mapped onto them. That gives
+        # an identical (src,dst) key belonging to a different application, so
+        # comparing raw node pairs would wrongly flag correct behaviour. The
+        # real invariant is ownership: every emitted row must belong to an
+        # application that is present in the output ledger.
+        owned = {(e["src_node"], e["dst_node"])
+                 for a in ledger["apps"] for e in a["edges"]}
+        orphans = sorted({(r["src"], r["dst"]) for r in rows} - owned)
+        c.check("R3", "every emitted row belongs to an application in the output "
+                      "ledger (no orphaned traffic)",
+                not orphans, f"orphaned rows: {orphans[:5]}")
+
+        # Core reuse is expected; assert it is handled safely rather than absent.
         done_edges = {(e["src_node"], e["dst_node"])
                       for i in done_ids for e in by_id[i]["edges"]}
-        still = sorted({(r["src"], r["dst"]) for r in rows} & done_edges)
-        c.check("R3", "no finished application's flow is re-emitted",
-                not still, f"re-emitted: {still[:5]}")
+        reused = sorted({(r["src"], r["dst"]) for r in rows} & done_edges)
+        owner_of = {(e["src_node"], e["dst_node"]): int(a["id"])
+                    for a in ledger["apps"] for e in a["edges"]}
+        stale = [pair for pair in reused
+                 if int(out_by_id[owner_of[pair]].get("placed_epoch", -1)) != EPOCH_IDX]
+        c.check("R3b", f"every reused (src,dst) pair belongs to a freshly re-placed "
+                       f"application stamped placed_epoch={EPOCH_IDX} "
+                       f"({len(reused)} pairs reused from finished apps)",
+                not stale,
+                "a reused pair owned by an app NOT stamped this epoch would let "
+                "the generator credit it with the previous occupant's delivery "
+                f"history: {stale[:5]}")
+        if reused:
+            print(f"    note: {len(reused)} (src,dst) pair(s) freed by finished "
+                  f"applications were reused by re-placed ones, e.g. {reused[:4]}. "
+                  "This is correct core reuse; placed_epoch is what stops the new "
+                  "owner inheriting the old delivery history.")
 
         # ---------- THE pinning check ------------------------------------
         moved = []
