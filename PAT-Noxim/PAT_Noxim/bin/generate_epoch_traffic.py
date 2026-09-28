@@ -497,10 +497,17 @@ def main() -> int:
                        for e in app["edges"]]
             if not windows:
                 continue
-            already = max(0, min(max(o for _, o in windows), start)
-                          - min(w for w, _ in windows))
+            # Credit the app's own arming semantics, not the span of its
+            # edge windows: it is armed from its first window_on for at most
+            # runtime cycles. Using max(window_off) across staggered edges
+            # would over-credit and leave too little budget.
+            on_first = min(w for w, _ in windows)
+            runtime = runtime_of.get(app_id)
+            horizon = (on_first + runtime if runtime is not None
+                       else max(o for _, o in windows))
+            already = max(0, min(horizon, start) - on_first)
             if already > 0:
-                armed[app_id] = min(already, runtime_of.get(app_id, already))
+                armed[app_id] = already
 
     for app_id in known_done:
         status[app_id] = "done"

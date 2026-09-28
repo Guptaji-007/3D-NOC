@@ -65,6 +65,7 @@ def parse_log(path: Path) -> dict:
     out["epoch reloads"] = len(re.findall(r"Reloaded traffic epoch", text))
     out["generator failures"] = len(re.findall(r"Traffic generator failed", text))
     out["table kept (no regen)"] = len(re.findall(r"keeping current table", text))
+    out["workload completed early"] = len(re.findall(r"Workload complete at cycle", text))
     return out
 
 
@@ -158,7 +159,8 @@ def main() -> int:
         row(label)
 
     print(f"\n-- DYNAMIC LOOP ACTIVITY (dynamic run only) " + "-" * 31)
-    for label in ("epoch reloads", "generator failures", "table kept (no regen)"):
+    for label in ("epoch reloads", "generator failures", "table kept (no regen)",
+                  "workload completed early"):
         print(f"{label:<{width}}{fmt(left.get(label)):>16}{fmt(right.get(label)):>16}"
               f"{'':>12}")
     for label, value in dynamic_extras(args.bin_dir.resolve()).items():
