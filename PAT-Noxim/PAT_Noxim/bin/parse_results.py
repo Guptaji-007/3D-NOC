@@ -1,64 +1,127 @@
 #!/usr/bin/env python3
-"""Extract comparable metrics from Noxim run logs.
+"""Compare a static Noxim run against a dynamic (epoch + re-mapping) run.
 
-    python3 parse_results.py static.log dynamic.log [--ledger task_ledger.json]
+    python3 parse_results.py static.log dynamic.log [options]
+
+Groups every metric Noxim reports, plus temperature and dynamic-loop
+statistics. Metrics are ordered so the ones that decide whether the
+comparison is even valid come first.
 """
-
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import re
 from pathlib import Path
 
-# label -> (regex, cast). Each pattern captures one numeric field.
-METRICS = [
-    ("cycles executed",        r"\(\s*(\d+)\s+cycles executed\)",            int),
-    ("received packets",       r"Total received packets\s*:\s*([\d.eE+-]+)", float),
-    ("received flits",         r"Total received flits\s*:\s*([\d.eE+-]+)",   float),
-    ("avg delay (cyc)",        r"Global average delay\s*:\s*([\d.eE+-]+)",   float),
-    ("max delay (cyc)",        r"Max delay\s*:\s*([\d.eE+-]+)",              float),
-    ("avg throughput",         r"Global average throughput\s*:\s*([\d.eE+-]+)", float),
-    ("total energy (J)",       r"Total energy\s*:\s*([\d.eE+-]+)",           float),
+# (label, regex, cast). Each captures one numeric field from the run log.
+GROUPS: list[tuple[str, list[tuple[str, str, type]]]] = [
+    ("VALIDITY GATE — must match, or nothing below is comparable", [
+        ("cycles executed",        r"\(\s*(\d+)\s+cycles executed\)",               int),
+        ("received packets",       r"Total received packets\s*:\s*([\d.eE+-]+)",    float),
+        ("received header flits",  r"Total received Header flits\s*:\s*([\d.eE+-]+)", float),
+        ("received flits",         r"Total received flits\s*:\s*([\d.eE+-]+)",      float),
+    ]),
+    ("LATENCY", [
+        ("avg delay (cyc)",        r"Global average delay\s*:\s*([\d.eE+-]+)",      float),
+        ("max delay (cyc)",        r"Max delay\s*:\s*([\d.eE+-]+)",                 float),
+        ("avg buffer wait (cyc)",  r"Avg waiting time in each buffer:\s*([\d.eE+-]+)", float),
+    ]),
+    ("THROUGHPUT", [
+        ("avg throughput",         r"Global average throughput\s*:\s*([\d.eE+-]+)", float),
+        ("throughput / IP",        r"Throughput\s*:\s*([\d.eE+-]+)",                float),
+    ]),
+    ("ENERGY", [
+        ("total energy (J)",       r"Total energy\s*:\s*([\d.eE+-]+)",              float),
+        ("cores energy (J)",       r"Cores energy\s*:\s*([\d.eE+-]+)",              float),
+        ("routers energy (J)",     r"Routers energy\s*:\s*([\d.eE+-]+)",            float),
+    ]),
+    ("POWER", [
+        ("avg power (J/cyc)",      r"\+ Avg power\s*:\s*([\d.eE+-]+)",              float),
+        ("avg cores power",        r"Avg cores power\s*:\s*([\d.eE+-]+)",           float),
+        ("avg routers power",      r"Avg routers power\s*:\s*([\d.eE+-]+)",         float),
+        ("power per router",       r"Avg power per router\s*:\s*([\d.eE+-]+)",      float),
+        ("static power",           r"Static power\s*:\s*([\d.eE+-]+)",              float),
+        ("avg dynamic power",      r"Avg dynamic power\s*:\s*([\d.eE+-]+)",         float),
+    ]),
+    ("AREA — control: identical chip, so these MUST be 0%", [
+        ("total area (um^2)",      r"Total area\s*:\s*([\d.eE+-]+)",                float),
+        ("area per core",          r"Area per core\s*:\s*([\d.eE+-]+)",             float),
+        ("area per router",        r"\+ Area per router\s*:\s*([\d.eE+-]+)",        float),
+    ]),
 ]
 
 
 def parse_log(path: Path) -> dict:
     text = path.read_text(errors="replace")
-    out = {}
-    for label, pattern, cast in METRICS:
-        match = re.search(pattern, text)
-        out[label] = cast(match.group(1)) if match else None
+    out: dict[str, object] = {}
+    for _, metrics in GROUPS:
+        for label, pattern, cast in metrics:
+            m = re.search(pattern, text)
+            out[label] = cast(m.group(1)) if m else None
 
-    # epoch-mode signals
-    out["epochs"] = len(re.findall(r"Reloaded traffic epoch", text))
+    # dynamic-loop activity
+    out["epoch reloads"] = len(re.findall(r"Reloaded traffic epoch", text))
     out["generator failures"] = len(re.findall(r"Traffic generator failed", text))
+    out["table kept (no regen)"] = len(re.findall(r"keeping current table", text))
     return out
 
 
-def parse_temperature(path: Path) -> dict:
-    if not path.is_file():
-        return {"peak temp": None, "final avg temp": None}
-    peak, last_avg = None, None
+def parse_temperature(path: Path | None) -> dict:
+    out = {"peak temp (C)": None, "final avg temp (C)": None, "temp samples": None}
+    if not path or not path.is_file():
+        return out
+    peak = last = None
+    n = 0
     for line in path.read_text().splitlines()[1:]:
-        parts = line.split(",")
-        if len(parts) < 3:
+        f = line.split(",")
+        if len(f) < 3:
             continue
         try:
-            mx, avg = float(parts[1]), float(parts[2])
+            mx, avg = float(f[1]), float(f[2])
         except ValueError:
             continue
         peak = mx if peak is None else max(peak, mx)
-        last_avg = avg
-    return {"peak temp": peak, "final avg temp": last_avg}
+        last = avg
+        n += 1
+    return {"peak temp (C)": peak, "final avg temp (C)": last, "temp samples": n}
 
 
-def fmt(value) -> str:
-    if value is None:
+def dynamic_extras(bin_dir: Path) -> dict:
+    """Facts only the dynamic run produces."""
+    out: dict[str, object] = {}
+    ed = bin_dir / "epoch_traffic"
+    done_file = ed / "completed_apps.json"
+    if done_file.is_file():
+        st = json.loads(done_file.read_text())
+        out["applications completed"] = len(st.get("done", []))
+        armed = {int(k): int(v) for k, v in st.get("armed", {}).items()}
+        out["total armed cycles"] = sum(armed.values())
+    tables = glob.glob(str(ed / "traffic_epoch_*.txt"))
+    out["traffic tables generated"] = len(tables) if tables else None
+    ledger = bin_dir / "task_ledger.json"
+    if ledger.is_file():
+        apps = json.loads(ledger.read_text()).get("apps", [])
+        out["apps re-placed mid-run"] = sum(
+            1 for a in apps if int(a.get("placed_epoch", 0)) > 0)
+    return out
+
+
+def fmt(v) -> str:
+    if v is None:
         return "-"
-    if isinstance(value, float):
-        return f"{value:,.4g}"
-    return f"{value:,}"
+    if isinstance(v, float):
+        return f"{v:,.4g}"
+    return f"{v:,}"
+
+
+def delta(a, b) -> str:
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return "-"
+    if a == 0:
+        return "-" if b == 0 else "n/a"
+    return f"{(b - a) / a * 100:+.1f}%"
 
 
 def main() -> int:
@@ -67,39 +130,64 @@ def main() -> int:
     ap.add_argument("dynamic", type=Path)
     ap.add_argument("--static-temp", type=Path)
     ap.add_argument("--dynamic-temp", type=Path)
-    ap.add_argument("--ledger", type=Path, default=Path("task_ledger.json"))
+    ap.add_argument("--bin-dir", type=Path, default=Path("."))
+    ap.add_argument("--volume-tolerance", type=float, default=5.0,
+                    help="percent difference in delivered flits above which the "
+                         "comparison is declared invalid")
     args = ap.parse_args()
 
     left = parse_log(args.static)
     right = parse_log(args.dynamic)
-    if args.static_temp:
-        left.update(parse_temperature(args.static_temp))
-    if args.dynamic_temp:
-        right.update(parse_temperature(args.dynamic_temp))
+    left.update(parse_temperature(args.static_temp))
+    right.update(parse_temperature(args.dynamic_temp))
 
-    keys = [k for k, *_ in METRICS]
-    keys += [k for k in ("peak temp", "final avg temp", "epochs",
-                         "generator failures") if k in left or k in right]
+    width = 34
+    print(f"\n{'':<{width}}{'STATIC':>16}{'DYNAMIC':>16}{'DELTA':>12}")
 
-    width = max(len(k) for k in keys) + 2
-    print(f"{'metric':<{width}}{'static':>16}{'dynamic':>16}{'delta':>12}")
-    print("-" * (width + 44))
-    for key in keys:
-        a, b = left.get(key), right.get(key)
-        delta = "-"
-        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a:
-            delta = f"{(b - a) / a * 100:+.1f}%"
-        print(f"{key:<{width}}{fmt(a):>16}{fmt(b):>16}{delta:>12}")
+    def row(label):
+        a, b = left.get(label), right.get(label)
+        print(f"{label:<{width}}{fmt(a):>16}{fmt(b):>16}{delta(a, b):>12}")
 
-    if args.ledger.is_file():
-        ledger = json.loads(args.ledger.read_text())
-        remapped = [a["id"] for a in ledger["apps"] if a.get("placed_epoch", 0) > 0]
-        print(f"\napplications re-placed mid-run: {len(remapped)} {sorted(remapped)}")
+    for title, metrics in GROUPS:
+        print(f"\n-- {title} " + "-" * max(0, 74 - len(title)))
+        for label, _, _ in metrics:
+            row(label)
 
-    done_file = args.dynamic.parent / "epoch_traffic" / "completed_apps.json"
-    if done_file.is_file():
-        done = json.loads(done_file.read_text()).get("done", [])
-        print(f"applications observed complete : {len(done)} {sorted(done)}")
+    print(f"\n-- THERMAL " + "-" * 64)
+    for label in ("peak temp (C)", "final avg temp (C)", "temp samples"):
+        row(label)
+
+    print(f"\n-- DYNAMIC LOOP ACTIVITY (dynamic run only) " + "-" * 31)
+    for label in ("epoch reloads", "generator failures", "table kept (no regen)"):
+        print(f"{label:<{width}}{fmt(left.get(label)):>16}{fmt(right.get(label)):>16}"
+              f"{'':>12}")
+    for label, value in dynamic_extras(args.bin_dir.resolve()).items():
+        print(f"{label:<{width}}{'-':>16}{fmt(value):>16}{'':>12}")
+
+    # ---------------- validity verdict ----------------------------------
+    print("\n" + "=" * 78)
+    sf, df = left.get("received flits"), right.get("received flits")
+    if isinstance(sf, (int, float)) and isinstance(df, (int, float)) and sf:
+        gap = abs(df - sf) / sf * 100
+        if gap <= args.volume_tolerance:
+            print(f"VALID: delivered volume differs by {gap:.1f}% "
+                  f"(<= {args.volume_tolerance}%). Both runs moved the same work,")
+            print("so the latency / energy / thermal rows below are a fair comparison.")
+        else:
+            print(f"NOT COMPARABLE: delivered volume differs by {gap:.1f}% "
+                  f"(> {args.volume_tolerance}%).")
+            print("The two runs did not move the same amount of data, so every")
+            print("latency, throughput and energy difference is mostly explained by")
+            print("that, not by the scheduling approach. Fix the volume mismatch")
+            print("before drawing conclusions from any other row.")
+    else:
+        print("Could not read delivered volume from one of the logs.")
+
+    sa, da = left.get("total area (um^2)"), right.get("total area (um^2)")
+    if isinstance(sa, (int, float)) and isinstance(da, (int, float)) and sa != da:
+        print(f"\nWARNING: chip area differs ({sa} vs {da}). Same mesh should give")
+        print("identical area - check that both runs used the same -dimx/-dimy/-dimz.")
+    print("=" * 78)
     return 0
 
 
