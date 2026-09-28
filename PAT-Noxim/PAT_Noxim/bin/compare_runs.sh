@@ -16,6 +16,7 @@ BASE=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN=$BASE/PAT-Noxim/PAT_Noxim/bin
 MAPDIR=$BASE/HotSpot-7.0/standard/pair_algorithm
 GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph.xml}
+REPS=${4:-5}   # seeded repetitions; injection is probabilistic
 
 for d in "$BASE"/systemc-3.0.1/lib-*; do
     [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"
@@ -53,32 +54,44 @@ python3 check_horizon.py traffic_baseline.txt task_ledger_baseline.json "$SIM"
 HORIZON_OK=$?
 echo "    sim $SIM cycles, epoch $EPOCH"
 
-echo
-echo "==> 3/5  STATIC run (traffic table fixed for the whole run)"
-rm -rf results_static && mkdir -p results_static
-./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" \
-    -traffic table traffic_baseline.txt > static.log 2>&1
-[ -f results/TEMP/live_temperature.csv ] && \
-    cp results/TEMP/live_temperature.csv results_static/temp.csv
-echo "    done ($(grep -c 'cycles executed' static.log) completion line)"
+# Noxim seeds its RNG from time(NULL) by default, so without -seed the two arms
+# get different random streams and the difference between them is partly noise.
+# Each repetition pins ONE seed and gives it to both arms, which pairs them;
+# repeating over seeds then separates a real effect from sampling variation.
+rm -rf sweep && mkdir -p sweep
 
-echo
-echo "==> 4/5  DYNAMIC run (epoch regeneration + re-mapping)"
-cp traffic_baseline.txt traffic_pair.txt
-cp task_ledger_baseline.json task_ledger.json
-rm -rf epoch_traffic results_dynamic && mkdir -p epoch_traffic results_dynamic
-./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" \
-    -traffic table traffic_pair.txt \
-    -traffic_epoch_cycles "$EPOCH" \
-    -traffic_epoch_dir epoch_traffic \
-    -traffic_epoch_generator generate_epoch_traffic.py \
-    -traffic_epoch_ledger task_ledger.json \
-    -traffic_epoch_mapper "$MAPDIR/new_program" \
-    -traffic_epoch_graph "$GRAPH" > dynamic.log 2>&1
-[ -f results/TEMP/live_temperature.csv ] && \
-    cp results/TEMP/live_temperature.csv results_dynamic/temp.csv
-echo "    $(grep -c 'Reloaded traffic epoch' dynamic.log) traffic reloads, "\
-"$(ls epoch_traffic/traffic_epoch_*.txt 2>/dev/null | wc -l) tables generated"
+for rep in $(seq 1 "$REPS"); do
+    SEED=$(( 1000 + rep ))
+
+    echo
+    echo "==> 3/5  [seed $SEED] STATIC run"
+    rm -rf results_static && mkdir -p results_static
+    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+        -traffic table traffic_baseline.txt > static.log 2>&1
+    [ -f results/TEMP/live_temperature.csv ] && \
+        cp results/TEMP/live_temperature.csv results_static/temp.csv
+
+    echo "==> 4/5  [seed $SEED] DYNAMIC run"
+    cp traffic_baseline.txt traffic_pair.txt
+    cp task_ledger_baseline.json task_ledger.json
+    rm -rf epoch_traffic results_dynamic && mkdir -p epoch_traffic results_dynamic
+    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+        -traffic table traffic_pair.txt \
+        -traffic_epoch_cycles "$EPOCH" \
+        -traffic_epoch_dir epoch_traffic \
+        -traffic_epoch_generator generate_epoch_traffic.py \
+        -traffic_epoch_ledger task_ledger.json \
+        -traffic_epoch_mapper "$MAPDIR/new_program" \
+        -traffic_epoch_graph "$GRAPH" > dynamic.log 2>&1
+    [ -f results/TEMP/live_temperature.csv ] && \
+        cp results/TEMP/live_temperature.csv results_dynamic/temp.csv
+
+    echo "    $(grep -c 'Reloaded traffic epoch' dynamic.log) reloads, "\
+"$(ls epoch_traffic/traffic_epoch_*.txt 2>/dev/null | wc -l) tables"
+
+    python3 parse_results.py static.log dynamic.log --quiet \
+        --json "sweep/rep_$(printf '%02d' "$rep").json" --bin-dir "$BIN"
+done
 
 echo
 echo "==> 5/5  correctness invariants"
@@ -86,10 +99,15 @@ python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" 2>&1 | tail -4
 python3 tests/test_stage2_measurement.py --bin-dir "$BIN" 2>&1 | tail -3
 
 echo
+echo "==> last repetition, single-run detail"
 python3 parse_results.py static.log dynamic.log \
     --static-temp results_static/temp.csv \
     --dynamic-temp results_dynamic/temp.csv \
     --bin-dir "$BIN"
+
+echo
+echo "==> aggregate across $REPS seeded repetitions"
+python3 aggregate_runs.py sweep/rep_*.json
 
 if [ "$HORIZON_OK" -ne 0 ]; then
     echo

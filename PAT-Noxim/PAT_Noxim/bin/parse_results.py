@@ -132,6 +132,11 @@ def main() -> int:
     ap.add_argument("--static-temp", type=Path)
     ap.add_argument("--dynamic-temp", type=Path)
     ap.add_argument("--bin-dir", type=Path, default=Path("."))
+    ap.add_argument("--json", type=Path,
+                    help="also dump the parsed metrics as JSON, for aggregating "
+                         "several seeded repetitions")
+    ap.add_argument("--quiet", action="store_true",
+                    help="suppress the table (useful when sweeping seeds)")
     ap.add_argument("--volume-tolerance", type=float, default=5.0,
                     help="percent difference in delivered flits above which the "
                          "comparison is declared invalid")
@@ -141,6 +146,13 @@ def main() -> int:
     right = parse_log(args.dynamic)
     left.update(parse_temperature(args.static_temp))
     right.update(parse_temperature(args.dynamic_temp))
+
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps({"static": left, "dynamic": right},
+                                        indent=2), encoding="utf-8")
+    if args.quiet:
+        return 0
 
     width = 34
     print(f"\n{'':<{width}}{'STATIC':>16}{'DYNAMIC':>16}{'DELTA':>12}")
