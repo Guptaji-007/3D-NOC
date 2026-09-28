@@ -480,8 +480,27 @@ def main() -> int:
     # application's armed time is capped at its runtime so the dynamic run
     # injects exactly as much traffic as the static table does.
     done_file = args.done_file or (args.state.parent / "completed_apps.json")
+    first_generation = not done_file.is_file()
     known_done, armed = load_epoch_state(done_file)
     runtime_of = {int(a["id"]): int(a["runtime"]) for a in ledger["apps"]}
+
+    # The mapper's own table is live from cycle 0 until this first epoch
+    # boundary, so it has already armed every application inside its baseline
+    # window. That arming has to be credited here: otherwise each application
+    # is granted a fresh full-runtime budget on top of what it already
+    # injected, and the dynamic run moves more traffic than the workload
+    # contains.
+    if first_generation:
+        for app in ledger["apps"]:
+            app_id = int(app["id"])
+            windows = [(int(e["window_on"]), int(e["window_off"]))
+                       for e in app["edges"]]
+            if not windows:
+                continue
+            already = max(0, min(max(o for _, o in windows), start)
+                          - min(w for w, _ in windows))
+            if already > 0:
+                armed[app_id] = min(already, runtime_of.get(app_id, already))
 
     for app_id in known_done:
         status[app_id] = "done"
@@ -518,14 +537,18 @@ def main() -> int:
     tally = {name: sum(1 for s in status.values() if s == name)
              for name in ("done", "running", "pending")}
 
+    # Nothing left to arm: every application has now been armed for its full
+    # runtime. That is the workload finishing, not a failure, so it gets its
+    # own exit code. The caller keeps simulating - in-flight traffic still has
+    # to drain - but stops asking for new tables.
+    if not remaining:
+        print("generate_epoch_traffic: workload complete, nothing left to arm",
+              file=sys.stderr)
+        return 2
+
     if args.mapper:
         # Phase 3b: hand the observed state back to the mapper so pending
         # applications are re-placed into the cores that are genuinely free.
-        if not remaining:
-            print("generate_epoch_traffic: every application is complete",
-                  file=sys.stderr)
-            return 1
-
         resume_file = args.output.parent / f"resume_epoch_{epoch_index:03d}.txt"
         resume_file.parent.mkdir(parents=True, exist_ok=True)
         write_resume_file(resume_file, ledger, status, epoch_index, remaining)

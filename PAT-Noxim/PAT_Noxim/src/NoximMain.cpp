@@ -17,6 +17,7 @@
 #include "NoximCmdLineParser.h"
 #include "NoximLog.h"
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <cstdio>
 
 using namespace std;
@@ -174,12 +175,16 @@ int sc_main(int arg_num, char *arg_vet[])
 	    NoximGlobalParams::traffic_epoch_dir[0] != '\0') {
 		const int target_cycle = getCurrentCycleNum() + NoximGlobalParams::simulation_time;
 		int epoch = 0;
+		// Set once the generator reports that every application has been armed
+		// for its full runtime. The simulation keeps running so in-flight
+		// traffic can drain, but there is nothing left to regenerate.
+		bool workload_complete = false;
 		while (getCurrentCycleNum() < target_cycle) {
 			int remaining = target_cycle - getCurrentCycleNum();
 			int chunk = min(remaining, NoximGlobalParams::traffic_epoch_cycles);
 			sc_start(chunk * CYCLE_PERIOD, SC_NS);
 
-			if (getCurrentCycleNum() < target_cycle) {
+			if (getCurrentCycleNum() < target_cycle && !workload_complete) {
 				char epoch_filename[512];
 				char state_filename[512];
 				snprintf(epoch_filename, sizeof(epoch_filename), "%s/traffic_epoch_%03d.txt",
@@ -209,9 +214,20 @@ int sc_main(int arg_num, char *arg_vet[])
 						+ " --graph " + shellQuote(NoximGlobalParams::traffic_epoch_graph)
 						+ " --epoch-index " + to_string(epoch);
 				}
-				if (system(generator_command.c_str()) != 0)
+				int generator_status = system(generator_command.c_str());
+				int generator_code = (generator_status == -1)
+					? -1 : WEXITSTATUS(generator_status);
+				// Exit code 2 means the workload is finished, which is normal
+				// termination rather than a failure.
+				if (generator_code == 2) {
+					workload_complete = true;
+					cout << "Workload complete at cycle " << getCurrentCycleNum()
+					     << "; no further traffic regeneration" << endl;
+				} else if (generator_code != 0)
 					cout << "Traffic generator failed for epoch " << epoch << endl;
-				if (n->reloadTraffic(epoch_filename))
+				if (workload_complete) {
+					// Leave the current table in place and drain.
+				} else if (n->reloadTraffic(epoch_filename))
 					cout << "Reloaded traffic epoch " << epoch << " at cycle "
 					     << getCurrentCycleNum() << endl;
 				else
