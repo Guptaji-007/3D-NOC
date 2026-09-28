@@ -72,14 +72,24 @@ def main() -> int:
                 not bad_node, f"{bad_node[:5]}")
 
     # --- time never rewinds ----------------------------------------------
+    # Tables deliberately OVERLAP in time: each one describes the remaining
+    # schedule from its own epoch boundary onwards, keeping applications whose
+    # scheduled turn has not arrived at their original start. So the invariant
+    # is not that tables tile time, but that no row is ever armed for a cycle
+    # that has already been simulated.
     rewind = []
-    prev_end = None
-    for _, p, rows in tables:
-        start = min(r["on"] for r in rows)
-        if prev_end is not None and start < prev_end - 1:
-            rewind.append(f"{p.name}: starts at {start}, previous table ended {prev_end}")
-        prev_end = max(r["off"] for r in rows)
-    c.check("S5.6", "each table's window starts at or after the previous one ended",
+    for n, p, rows in tables:
+        state = epoch_dir / f"runtime_state_epoch_{n:03d}.json"
+        if not state.is_file():
+            continue
+        boundary = load_json(state).get("cycle")
+        if boundary is None:
+            continue
+        early = [r for r in rows if r["on"] < boundary]
+        if early:
+            rewind.append(f"{p.name}: {len(early)} rows start before the epoch "
+                          f"boundary {boundary} (earliest {min(r['on'] for r in early)})")
+    c.check("S5.6", "no row is armed for a cycle that has already been simulated",
             not rewind, "\n".join(rewind[:5]))
 
     starts = [min(r["on"] for r in rows) for _, _, rows in tables]

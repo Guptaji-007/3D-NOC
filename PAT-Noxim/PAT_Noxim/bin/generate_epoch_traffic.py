@@ -223,13 +223,20 @@ def classify_apps(ledger: dict, delivered: set[tuple[int, int]],
 # --------------------------------------------------------------------------
 
 def build_rows(ledger: dict, status: dict[int, str], start: int,
-               remaining: dict[int, int]) -> list[tuple]:
+               remaining: dict[int, int],
+               origin: dict[int, int] | None = None) -> list[tuple]:
     """One row per edge of every still-active application.
 
     The window is the application's remaining injection budget, not the full
     epoch, so total injected traffic over the run equals pir * runtime - the
     same volume the static traffic table produces.
+
+    It opens at the application's ORIGINAL scheduled start when that start is
+    still ahead, and only at the epoch boundary once its turn has passed.
+    That keeps the mapper's stagger instead of firing every pending
+    application at the same instant.
     """
+    origin = origin or {}
     rows = []
     for app in ledger["apps"]:
         app_id = int(app["id"])
@@ -238,10 +245,11 @@ def build_rows(ledger: dict, status: dict[int, str], start: int,
         window = remaining.get(app_id, 0)
         if window <= 0:
             continue
+        w_on = max(start, origin.get(app_id, start))
         for edge in app["edges"]:
             rows.append((edge["src_node"], edge["dst_node"],
                          float(edge["pir"]), float(edge["pir"]),
-                         start, start + window, app_id))
+                         w_on, w_on + window, app_id))
     return rows
 
 
@@ -271,7 +279,8 @@ def check_invariants(rows: list[tuple], ledger: dict, status: dict[int, str],
     return errors
 
 
-def load_epoch_state(path: Path) -> tuple[set[int], dict[int, int]]:
+def load_epoch_state(path: Path) -> tuple[set[int], dict[int, int],
+                                          dict[int, int]]:
     """Durable cross-epoch state: which apps finished, and how long each has
     been armed for injection.
 
@@ -281,30 +290,39 @@ def load_epoch_state(path: Path) -> tuple[set[int], dict[int, int]]:
     classify_apps() on the next boundary, fall back to 'pending', and be
     re-mapped and re-run.
 
+    `origin` is each application's start cycle in the mapper's ORIGINAL
+    schedule. The mapper deliberately staggers applications over time, and
+    the ledger is rewritten every epoch, so the original start has to be
+    preserved here or the stagger is lost and every pending application fires
+    at the same epoch boundary.
+
     `armed` is what bounds total injection. Each application injects for at
     most its own runtime worth of cycles across the whole run, exactly as the
     static traffic table does, so the dynamic run cannot deliver more traffic
     than the workload actually contains.
     """
     if not path.is_file():
-        return set(), {}
+        return set(), {}, {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         done = {int(x) for x in data.get("done", [])}
         armed = {int(k): int(v) for k, v in data.get("armed", {}).items()}
-        return done, armed
+        origin = {int(k): int(v) for k, v in data.get("origin", {}).items()}
+        return done, armed, origin
     except (ValueError, AttributeError) as error:
         raise ValueError(f"{path}: unreadable epoch-state file") from error
 
 
-def save_epoch_state(path: Path, done: set[int], armed: dict[int, int]) -> None:
+def save_epoch_state(path: Path, done: set[int], armed: dict[int, int],
+                     origin: dict[int, int]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump({"done": sorted(done),
-                       "armed": {str(k): v for k, v in sorted(armed.items())}},
+                       "armed": {str(k): v for k, v in sorted(armed.items())},
+                       "origin": {str(k): v for k, v in sorted(origin.items())}},
                       handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -339,10 +357,11 @@ def read_traffic_rows(path: Path) -> list[tuple]:
 
 
 def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
-                      epoch_index: int, remaining: dict[int, int]) -> None:
+                      epoch_index: int, remaining: dict[int, int],
+                      origin: dict[int, int]) -> None:
     """Line-oriented handoff to the mapper's --resume mode.
 
-        S <app_id> <status> <placed_epoch> <remaining_cycles>
+        S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
         P <app_id> <task_index> <flat_node_id>
 
     Placements are emitted only for running applications: those are pinned
@@ -352,6 +371,11 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
     remaining_cycles is the application's leftover injection budget; the
     mapper uses it as the row's window length so total injected traffic stays
     bounded by pir * runtime.
+
+    original_start is where the mapper first scheduled the application. The
+    mapper opens the row at max(epoch_start, original_start), so an app whose
+    turn has not come yet keeps waiting instead of being pulled forward into
+    the current epoch along with everything else.
     """
     placed_of = {int(a["id"]): int(a.get("placed_epoch", 0)) for a in ledger["apps"]}
     nodes_of = {int(a["id"]): a.get("task_nodes", []) for a in ledger["apps"]}
@@ -360,7 +384,8 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
         handle.write(f"# epoch {epoch_index}\n")
         for app_id in sorted(status):
             handle.write(f"S {app_id} {status[app_id]} "
-                         f"{placed_of.get(app_id, 0)} {remaining.get(app_id, 0)}\n")
+                         f"{placed_of.get(app_id, 0)} {remaining.get(app_id, 0)} "
+                         f"{origin.get(app_id, 0)}\n")
         for app_id in sorted(status):
             if status[app_id] != "running":
                 continue
@@ -481,7 +506,7 @@ def main() -> int:
     # injects exactly as much traffic as the static table does.
     done_file = args.done_file or (args.state.parent / "completed_apps.json")
     first_generation = not done_file.is_file()
-    known_done, armed = load_epoch_state(done_file)
+    known_done, armed, origin = load_epoch_state(done_file)
     runtime_of = {int(a["id"]): int(a["runtime"]) for a in ledger["apps"]}
 
     # The mapper's own table is live from cycle 0 until this first epoch
@@ -508,6 +533,10 @@ def main() -> int:
             already = max(0, min(horizon, start) - on_first)
             if already > 0:
                 armed[app_id] = already
+            # Remember where the mapper originally scheduled this app. The
+            # ledger is rewritten every epoch, so this is the only surviving
+            # record of the stagger.
+            origin[app_id] = on_first
 
     for app_id in known_done:
         status[app_id] = "done"
@@ -522,22 +551,34 @@ def main() -> int:
 
     known_done |= {app_id for app_id, state in status.items() if state == "done"}
 
+    # Each application keeps its ORIGINAL start when that start is still in
+    # the future, and is only pulled forward to the epoch boundary once its
+    # scheduled time has passed. That preserves the mapper's stagger; arming
+    # every pending app at `start` concentrates the whole workload into one
+    # burst and is what drove the measured latency regression.
+    #
+    # The budget is the app's whole remaining runtime rather than one epoch's
+    # worth, because the row's window now begins at its own start rather than
+    # at this boundary. Only the part of that window which actually falls
+    # inside this epoch is charged against the budget - a row whose window
+    # lies in the future has not injected anything yet.
     remaining: dict[int, int] = {}
     for app_id, state in list(status.items()):
         if state == "done" or app_id not in runtime_of:
             continue
-        budget = min(args.epoch_cycles,
-                     max(0, runtime_of[app_id] - armed.get(app_id, 0)))
+        budget = max(0, runtime_of[app_id] - armed.get(app_id, 0))
         if budget <= 0:
             status[app_id] = "done"
             known_done.add(app_id)
         else:
             remaining[app_id] = budget
 
-    for app_id, window in remaining.items():
-        armed[app_id] = armed.get(app_id, 0) + window
+    for app_id, budget in remaining.items():
+        w_on = max(start, origin.get(app_id, start))
+        elapsed = max(0, min(w_on + budget, end) - max(w_on, start))
+        armed[app_id] = armed.get(app_id, 0) + elapsed
 
-    save_epoch_state(done_file, known_done, armed)
+    save_epoch_state(done_file, known_done, armed, origin)
 
     epoch_index = (args.epoch_index if args.epoch_index is not None
                    else int(history[-1].get("epoch", len(history))))
@@ -558,7 +599,8 @@ def main() -> int:
         # applications are re-placed into the cores that are genuinely free.
         resume_file = args.output.parent / f"resume_epoch_{epoch_index:03d}.txt"
         resume_file.parent.mkdir(parents=True, exist_ok=True)
-        write_resume_file(resume_file, ledger, status, epoch_index, remaining)
+        write_resume_file(resume_file, ledger, status, epoch_index, remaining,
+                          origin)
 
         try:
             produced = run_mapper(args.mapper, args.graph, resume_file,
@@ -588,7 +630,7 @@ def main() -> int:
               f"running={tally['running']} pending={tally['pending']} | "
               f"remapped via {args.mapper.name}")
     else:
-        rows = build_rows(ledger, status, start, remaining)
+        rows = build_rows(ledger, status, start, remaining, origin)
 
         errors = check_invariants(rows, ledger, status, start, end)
         if errors:

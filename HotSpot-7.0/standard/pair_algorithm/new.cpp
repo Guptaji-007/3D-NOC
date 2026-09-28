@@ -1241,11 +1241,12 @@ int resume_epoch_index = 0;
 map<int, string> resume_status;             // app id -> done | running | pending
 map<int, int> resume_placed_epoch;          // app id -> epoch its placement was made
 map<int, int> resume_remaining;             // app id -> leftover injection budget
+map<int, int> resume_origin;                // app id -> start cycle in the ORIGINAL schedule
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
 // needs no parser. Written by generate_epoch_traffic.py:
-//   S <app_id> <status> <placed_epoch>
+//   S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
 //   P <app_id> <task_index> <flat_node_id>
 bool load_resume(const char *path)
 {
@@ -1266,13 +1267,17 @@ bool load_resume(const char *path)
         ss >> tag;
         if (tag == "S")
         {
-            int id, placed = 0, remaining = 0;
+            int id, placed = 0, remaining = 0, origin = 0;
             string status;
             if (ss >> id >> status)
             {
                 resume_status[id] = status;
                 resume_placed_epoch[id] = (ss >> placed) ? placed : 0;
                 resume_remaining[id] = (ss >> remaining) ? remaining : 0;
+                // Older resume files carry no original start; falling back to
+                // -1 keeps them working (the row then opens at the epoch
+                // boundary, the previous behaviour).
+                resume_origin[id] = (ss >> origin) ? origin : -1;
             }
         }
         else if (tag == "P")
@@ -1701,10 +1706,23 @@ int main(int argc, char *argv[])
                                 if (rit != resume_remaining.end() && rit->second > 0)
                                     budget = rit->second;
 
-                                int w_on  = resume_mode ? resume_start_cycle : v1[k][2];
-                                int w_off = resume_mode
-                                    ? (resume_start_cycle + budget)
-                                    : v1[k][3];
+                                // Preserve the mapper's stagger. An application
+                                // whose scheduled turn has not arrived keeps its
+                                // original start; one whose turn has passed is
+                                // pulled forward to the epoch boundary. Opening
+                                // every row at resume_start_cycle instead would
+                                // collapse the whole schedule into one burst.
+                                int w_on = resume_start_cycle;
+                                if (resume_mode)
+                                {
+                                    map<int, int>::iterator oit =
+                                        resume_origin.find(apps[i].id);
+                                    if (oit != resume_origin.end() && oit->second > w_on)
+                                        w_on = oit->second;
+                                }
+                                else
+                                    w_on = v1[k][2];
+                                int w_off = resume_mode ? (w_on + budget) : v1[k][3];
 
                                 // expected_packets is the application's TOTAL
                                 // communication target, tied to its runtime and

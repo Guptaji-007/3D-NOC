@@ -63,6 +63,14 @@ def main() -> int:
 
     states = numbered(args.dir.glob("runtime_state_epoch_*.json"), STATE_RE)
     traffics = numbered(args.dir.glob("traffic_epoch_*.txt"), TRAFFIC_RE)
+    # epoch number -> the cycle that epoch's table was generated at
+    boundary_of = {}
+    for path in states:
+        m = STATE_RE.search(path.name)
+        try:
+            boundary_of[int(m.group(1))] = json.loads(path.read_text())["cycle"]
+        except (ValueError, KeyError):
+            pass
     if not states:
         print(f"FAIL: no state files in {args.dir}")
         return 1
@@ -86,8 +94,9 @@ def main() -> int:
     # --- traffic files: shrinking, future-windowed, valid ------------------
     seen_apps_prev = None
     dropped_apps: set[int] = set()
-    last_end = None
     for path in traffics:
+        epoch_no = int(TRAFFIC_RE.search(path.name).group(1))
+        boundary = boundary_of.get(epoch_no)
         rows, periodic = read_traffic(path)
         if not rows:
             errs.append(f"{path.name}: empty traffic file")
@@ -105,11 +114,13 @@ def main() -> int:
                 errs.append(f"{path.name} row {i}: pir/por outside [0,1]")
             if not on < off:
                 errs.append(f"{path.name} row {i}: window_on >= window_off")
-            if last_end is not None and on < last_end - 1:
-                errs.append(f"{path.name} row {i}: window {on} rewinds before "
-                            f"previous epoch end {last_end}")
+            # Tables overlap by design - each carries the remaining schedule
+            # from its own boundary, preserving the mapper's stagger. What
+            # must never happen is a row armed for an already-simulated cycle.
+            if boundary is not None and on < boundary:
+                errs.append(f"{path.name} row {i}: window {on} starts before "
+                            f"the epoch boundary {boundary}")
             apps_here |= app_of_flow.get((s, d), set())
-        last_end = rows[0][5]
 
         # completed applications must never come back, in ANY later epoch
         revived = apps_here & dropped_apps
