@@ -48,6 +48,29 @@ def read_traffic(path: Path):
     return rows, periodic
 
 
+def worst_cumulative_pir(rows):
+    """Largest total injection rate any one source carries at any cycle.
+
+    Noxim thresholds one uniform draw against the SUM of a source's active
+    outgoing rates. Above 1.0 that source injects every cycle and its later
+    flows become unreachable, delivering nothing. Individually valid rates
+    can still sum past 1.0, which is why the per-row range check is not
+    enough on its own.
+    """
+    by_src = {}
+    for src, _, pir, _, on, off in rows:
+        by_src.setdefault(src, []).extend([(on, pir), (off, -pir)])
+    worst_src, worst = -1, 0.0
+    for src, events in by_src.items():
+        events.sort()
+        running = 0.0
+        for _, delta in events:
+            running += delta
+            if running > worst:
+                worst_src, worst = src, running
+    return worst_src, worst
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, default=Path("epoch_traffic"))
@@ -121,6 +144,12 @@ def main() -> int:
                 errs.append(f"{path.name} row {i}: window {on} starts before "
                             f"the epoch boundary {boundary}")
             apps_here |= app_of_flow.get((s, d), set())
+
+        worst_src, worst = worst_cumulative_pir(rows)
+        if worst > 1.0:
+            errs.append(f"{path.name}: source {worst_src} carries a cumulative "
+                        f"injection rate of {worst:.3f}; above 1.0 it injects "
+                        "every cycle and its later flows can never be selected")
 
         # completed applications must never come back, in ANY later epoch
         revived = apps_here & dropped_apps

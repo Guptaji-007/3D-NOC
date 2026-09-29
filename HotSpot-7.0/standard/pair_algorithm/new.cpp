@@ -19,6 +19,10 @@ using namespace tinyxml2;
 
 #define SATURATION_THRESHOLD 1000
 #define PIR 0.001//0.002//0.0005 // 0.001 //1.0
+// Largest cumulative injection rate any single source may carry. Noxim
+// compares one uniform draw against the SUM of a source's outgoing rates, so
+// a source above 1.0 injects every cycle and starves its later flows.
+#define PIR_CEILING 0.5
 int TEMP_THRESHOLD = 6000;
 const int Gw = 16;
 const int Gl = 8;
@@ -35,6 +39,11 @@ clock_t start, finish;
 // --- OPTIMIZATION 1: Integer Keys instead of String ---
 // Replaced repeated string parsing with integer logic.
 // Task ID Format: (AppID * 10000) + TaskIndex
+
+// Effective multiplier from communication volume to injection rate. Starts
+// at PIR and is clamped down by compute_pir_scale() for workloads whose
+// volumes would otherwise push a source past PIR_CEILING.
+double pir_scale = PIR;
 
 struct Application
 {
@@ -116,6 +125,23 @@ void singleNodePairAdding(Core &meshCore1, Core &meshCore2)
 {
     brickVector.push_back({&meshCore1, &meshCore2});
 }
+
+// Noxim thresholds injection on the CUMULATIVE rate of every flow leaving a
+// source (see NoximProcessingElement.cpp): a single uniform draw in [0,1) is
+// compared against that sum, and the destination is then picked by walking a
+// cumulative distribution. A source whose outgoing rates sum above 1.0
+// therefore fails twice - it injects unconditionally every cycle, and every
+// flow past the point where the distribution crosses 1.0 can never be
+// selected at all, so it silently delivers nothing.
+//
+// PIR on its own is a fixed multiplier that happens to suit small graphs. It
+// carries no knowledge of the volume scale, so a workload with large
+// communication volumes (netrace, for instance) produces rates in the
+// thousands. This clamps the multiplier to whatever keeps the busiest source
+// at PIR_CEILING. Graphs already below the ceiling keep PIR exactly, so
+// their results stay reproducible; only workloads that would be invalid are
+// rescaled, and then by one global factor that preserves every relative rate.
+void compute_pir_scale();
 
 double calc_runtime(Application app)
 {
@@ -1530,6 +1556,37 @@ int graphsUpdating(int argc, char *argv[])
     return 1;
 }
 
+// See the declaration above for why this clamp exists.
+void compute_pir_scale()
+{
+    double worst = 0.0;
+    for (size_t i = 0; i < apps.size(); i++)
+    {
+        // Every edge of an application shares one time window, so all of a
+        // task's outgoing flows are active together and their rates add up
+        // at that source.
+        map<int, double> out_volume;
+        for (size_t j = 0; j < apps[i].edges.size(); j++)
+            out_volume[apps[i].edges[j][0]] += apps[i].communicationVolume[j];
+        for (map<int, double>::iterator it = out_volume.begin();
+             it != out_volume.end(); ++it)
+            if (it->second > worst)
+                worst = it->second;
+    }
+
+    if (worst <= 0.0)
+        return;
+    double capped = PIR_CEILING / worst;
+    if (capped < pir_scale)
+    {
+        cerr << "pir: busiest source carries " << worst
+             << " volume units, which at " << PIR << " would give a cumulative"
+             << " rate of " << (PIR * worst) << "; scaling by " << capped
+             << " to keep it at " << PIR_CEILING << endl;
+        pir_scale = capped;
+    }
+}
+
 int main(int argc, char *argv[])
 {
     // int tot_nodes = Gw * Gl * Gh;
@@ -1572,6 +1629,7 @@ int main(int argc, char *argv[])
     }
 
     graphsUpdating(argc, argv);
+    compute_pir_scale();
     initiate();
     loadNodes();
     extra = (Gh % 2 == 0) ? 0 : Gw * Gl;
@@ -1613,7 +1671,8 @@ int main(int argc, char *argv[])
     taskLedger << "  \"mesh\": {\"gw\": " << Gw << ", \"gl\": " << Gl << ", \"gh\": " << Gh
                << ", \"nodes_per_layer\": " << (Gw * Gl)
                << ", \"total_nodes\": " << (Gw * Gl * Gh) << "},\n";
-    taskLedger << "  \"pir_base\": " << PIR << ",\n";
+    taskLedger << "  \"pir_base\": " << pir_scale << ",\n";
+    taskLedger << "  \"pir_ceiling\": " << PIR_CEILING << ",\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 
@@ -1691,7 +1750,7 @@ int main(int argc, char *argv[])
                                 edges_on_tsv++;
                             if (v1[k][2] != v1[k][3])
                             {
-                                double edge_pir = PIR * apps[i].communicationVolume[j];
+                                double edge_pir = pir_scale * apps[i].communicationVolume[j];
 
                                 // In resume mode the row is armed for this
                                 // application's remaining injection budget,

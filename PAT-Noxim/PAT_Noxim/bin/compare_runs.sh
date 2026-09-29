@@ -10,7 +10,7 @@
 set -uo pipefail
 
 SIM=${1:-auto}
-EPOCH=${2:-100}
+EPOCH=${2:-auto}
 
 BASE=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN=$BASE/PAT-Noxim/PAT_Noxim/bin
@@ -46,9 +46,35 @@ for l in open('traffic_baseline.txt'):
     l=l.strip()
     if l and not l.startswith('%'): m=max(m,int(l.split()[5]))
 print(m)")
+# Guard: some workloads (netrace, for instance) carry task weights in the
+# millions, so the mapper's schedule runs to hundreds of millions of cycles.
+# Sizing the run to that is not simulatable, so refuse rather than appear to
+# hang - a prefix of the workload is the sensible thing to simulate, and both
+# arms truncate identically now that the stagger is preserved.
+MAX_AUTO_SIM=5000000
 if [ "$SIM" = "auto" ]; then
     SIM=$(( HORIZON + HORIZON / 10 + 100 ))
+    if [ "$SIM" -gt "$MAX_AUTO_SIM" ]; then
+        echo "    REFUSING: the schedule needs $SIM cycles, over the $MAX_AUTO_SIM"
+        echo "    ceiling for auto-sizing. Cycle-accurate simulation of that would"
+        echo "    take days. Pass an explicit prefix instead, for example:"
+        echo "        $0 200000 4000 $GRAPH $REPS"
+        exit 1
+    fi
     echo "    horizon $HORIZON -> sim $SIM (auto, +10% drain margin)"
+fi
+
+# The epoch must scale with the run: a fixed 100 on a long run means tens of
+# thousands of mapper invocations, which costs far more than the simulation.
+if [ "$EPOCH" = "auto" ]; then
+    EPOCH=$(( SIM / 50 ))
+    [ "$EPOCH" -lt 100 ] && EPOCH=100
+    echo "    epoch auto-sized to $EPOCH (~$(( SIM / EPOCH )) boundaries)"
+fi
+BOUNDARIES=$(( SIM / EPOCH ))
+if [ "$BOUNDARIES" -gt 1000 ]; then
+    echo "    WARNING: $BOUNDARIES epoch boundaries, each re-running the mapper."
+    echo "    That will dominate runtime; consider a larger epoch."
 fi
 python3 check_horizon.py traffic_baseline.txt task_ledger_baseline.json "$SIM"
 HORIZON_OK=$?
