@@ -8,3 +8,8 @@ output.txt
 *.o
 *.grid.ttrace
 *.md
+
+# mapper step verification (HotSpot-7.0/standard/pair_algorithm/verify)
+HotSpot-7.0/standard/pair_algorithm/verify/.hotspot_native/
+HotSpot-7.0/standard/pair_algorithm/verify_out/
+HotSpot-7.0/standard/pair_algorithm/baseline_program
