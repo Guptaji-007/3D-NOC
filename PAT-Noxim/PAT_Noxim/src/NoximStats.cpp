@@ -281,6 +281,18 @@ double NoximStats::getLastFlitCycleFromSource(int src_id) const
     return -1.0;
 }
 
+// Latest flit arrival at this router from any source. Taken over the whole
+// chip, this is the cycle at which the last packet of the workload arrived -
+// the run's makespan, which Noxim otherwise never reports.
+double NoximStats::getLastReceivedFlitTime() const
+{
+    double last = 0.0;
+    for (unsigned int i = 0; i < chist.size(); i++)
+        if (chist[i].total_received_flits > 0 && chist[i].last_received_flit_time > last)
+            last = chist[i].last_received_flit_time;
+    return last;
+}
+
 unsigned int NoximStats::getTotalCommunications()
 {
     return chist.size();

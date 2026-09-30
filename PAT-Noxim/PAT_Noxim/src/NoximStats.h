@@ -80,6 +80,7 @@ class NoximStats {
     unsigned int getReceivedFlitsFromSource(int src_id) const;
     unsigned int getReceivedPacketsFromSource(int src_id) const;
     double       getLastFlitCycleFromSource(int src_id) const;
+    double       getLastReceivedFlitTime() const;   // latest arrival from any source
 
     // Returns the number of communications whose destination is the
     // current node

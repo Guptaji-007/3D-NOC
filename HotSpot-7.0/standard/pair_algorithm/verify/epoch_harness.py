@@ -38,10 +38,13 @@ from pathlib import Path
 
 def read_table(path: Path) -> list[tuple]:
     rows = []
-    for line in path.read_text().splitlines():
+    for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if line and not line.startswith("%"):
             f = line.split()
+            if len(f) < 6:
+                raise SystemExit(f"{path}:{n}: not a traffic-table row "
+                                 f"(need 6 fields: src dst pir por on off): {line!r}")
             rows.append((int(f[0]), int(f[1]), float(f[2]), int(f[4]), int(f[5])))
     return rows
 
@@ -67,6 +70,10 @@ def main() -> int:
     ap.add_argument("--hotspot", default="",
                     help="x0,x1,y0,y1: tiles in this box get extra activity")
     args = ap.parse_args()
+
+    # Clear the output FIRST: if anything below fails, no earlier run's results
+    # may be left behind for a verifier to read and "pass".
+    shutil.rmtree(args.out, ignore_errors=True)
 
     base_table = read_table(args.baseline_dir / "test_traffic.txt")
     base_ledger = json.loads((args.baseline_dir / "task_ledger.json").read_text())

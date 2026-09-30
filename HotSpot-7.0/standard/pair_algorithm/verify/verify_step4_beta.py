@@ -144,6 +144,11 @@ def main() -> int:
         c.check("B1 beta = 0 reproduces the previous algorithm exactly",
                 base == outputs[0.0][0] if 0.0 in outputs else False)
 
+    if all(placed == 0 for _, placed, _, _, _ in rows):
+        c.check("B2 the synthetic epoch places at least one application", False,
+                "no application was placed at any beta - check that --ledger "
+                "belongs to --graph")
+        return c.done()
     heats = [h for _, placed, _, h, _ in rows]
     monotone = all(b <= a + 1e-9 for a, b in zip(heats, heats[1:]))
     c.check("B2 mean heat of new placements never rises as beta rises",

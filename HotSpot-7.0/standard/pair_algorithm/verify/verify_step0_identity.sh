@@ -68,7 +68,27 @@ for g in "${GRAPHS[@]}"; do
             cp "$STATIC_FROM/traffic_baseline.txt" "$OUT/$name/static_baseline/test_traffic.txt"
             cp "$STATIC_FROM/task_ledger_baseline.json" "$OUT/$name/static_baseline/task_ledger.json"
         fi
-        echo "  [SKIP] A static: reusing $(wc -l < "$OUT/$name/static_baseline/test_traffic.txt") rows from $STATIC_FROM (quick mode)"
+        # The reused table must belong to THIS graph: every row a 6-field
+        # traffic row, and the ledger holding exactly the graph's applications.
+        if ! python3 - "$g" "$OUT/$name/static_baseline" <<'PY'
+import json, re, sys
+graph, d = sys.argv[1], sys.argv[2]
+apps_in_graph = len(set(re.findall(r'<node title="t(\d+)_', open(graph).read())))
+bad = [l for l in open(f"{d}/test_traffic.txt")
+       if l.strip() and not l.startswith("%") and len(l.split()) < 6]
+ledger = json.load(open(f"{d}/task_ledger.json"))
+n = len(ledger.get("apps", []))
+if bad or n != apps_in_graph:
+    print(f"  reused table does not belong to {graph}: {n} apps in its ledger vs "
+          f"{apps_in_graph} in the graph, {len(bad)} malformed rows")
+    sys.exit(1)
+PY
+        then
+            echo "  [FAIL] A static: STATIC_FROM=$STATIC_FROM holds another workload's table."
+            echo "         Re-run the static mapper for this graph, or drop STATIC_FROM."
+            exit 1
+        fi
+        echo "  [SKIP] A static: reusing $(wc -l < "$OUT/$name/static_baseline/test_traffic.txt") rows from $STATIC_FROM (quick mode, verified to belong to $name)"
     else
         run baseline_program "$OUT/$name/static_baseline" "$g"; rb=$?
         run new_program      "$OUT/$name/static_new"      "$g"; rn=$?

@@ -36,7 +36,7 @@ harness() {   # harness <name> <mapper> <generator> [extra harness args...]
     local name=$1 mapper=$2 gen=$3; shift 3
     python3 verify/epoch_harness.py --graph "$GRAPH" --baseline-dir "$BASE" \
         --mapper "./$mapper" --generator "$GEN/$gen" --epoch "$EPOCH" \
-        --out "$H/$name" "$@"
+        --out "$H/$name" "$@" || fail "harness run '$name'"
 }
 
 step "STEP 1  application tracking (vs previous algorithm)"

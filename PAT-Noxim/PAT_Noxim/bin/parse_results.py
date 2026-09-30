@@ -27,6 +27,7 @@ GROUPS: list[tuple[str, list[tuple[str, str, type]]]] = [
         ("avg delay (cyc)",        r"Global average delay\s*:\s*([\d.eE+-]+)",      float),
         ("max delay (cyc)",        r"Max delay\s*:\s*([\d.eE+-]+)",                 float),
         ("avg buffer wait (cyc)",  r"Avg waiting time in each buffer:\s*([\d.eE+-]+)", float),
+        ("makespan (cyc)",         r"Last flit received at\s*:\s*([\d.eE+-]+)",   float),
     ]),
     ("THROUGHPUT", [
         ("avg throughput",         r"Global average throughput\s*:\s*([\d.eE+-]+)", float),

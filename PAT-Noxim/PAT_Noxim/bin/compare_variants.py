@@ -33,6 +33,7 @@ METRICS = [
     ("avg delay (cyc)", "avg delay"),
     ("max delay (cyc)", "max delay"),
     ("avg buffer wait (cyc)", "buffer wait"),
+    ("makespan (cyc)", "makespan"),
     ("avg throughput", "throughput"),
     ("total energy (J)", "energy"),
     ("avg dynamic power", "dyn power"),
@@ -106,6 +107,7 @@ SIMPLE = [
     ("avg delay (cyc)", "avg delay (cyc)"),
     ("max delay (cyc)", "max delay (cyc)"),
     ("avg buffer wait (cyc)", "buffer wait (cyc)"),
+    ("makespan (cyc)", "makespan (cyc)"),
     ("avg throughput", "throughput"),
     ("total energy (J)", "energy (J)"),
     ("avg dynamic power", "dynamic power"),
@@ -129,6 +131,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
               f"{fmt(paired(dyn, heat, key)):>15}")
     print("\nDYNAMIC  = epoch regeneration, apps keep their static placement")
     print("DYN+HEAT = dynamic + just-in-time placement + heat term (beta = 1)")
+    print("makespan = cycle the last flit arrived. If DYN+HEAT's latency gain comes with a")
+    print("           much longer makespan, it was bought by spreading the work out, not")
+    print("           by better placement. '-' means this Noxim build predates the metric.")
     print("hotspot  = hottest tile's energy / average tile's energy (lower = "
           "fewer hot spots;\n           dynamic runs only - static exports no "
           "per-tile data)")
