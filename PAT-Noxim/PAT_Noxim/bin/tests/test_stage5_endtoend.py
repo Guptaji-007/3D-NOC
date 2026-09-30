@@ -116,11 +116,39 @@ def main() -> int:
     else:
         c.check("S5.8", "(skipped: no resume files to map flows to applications)", True)
 
+    # The property that matters: a FINISHED application is never scheduled
+    # again. When the per-epoch ledgers exist (generator instrumentation),
+    # check that directly - every table's rows are owned by an application,
+    # and that application must not already be in the done set.
+    #
+    # The older flow-level proxy below ("a flow that left the schedule never
+    # returns") is only used when those ledgers are missing. It is wrong for
+    # just-in-time placement, where an application that has not started yet
+    # legitimately leaves the initial table and returns when its turn comes,
+    # possibly on a node pair some other application used before.
+    ledgers = {int(p.stem.split("_")[-1]): p
+               for p in epoch_dir.glob("ledger_epoch_*.json")}
+    if ledgers and resumes:
+        done_so_far: set = set()
+        resurrected = []
+        for n in sorted(ledgers):
+            if n in done_by_epoch:
+                done_so_far |= done_by_epoch[n]
+            live = {int(a["id"]) for a in load_json(ledgers[n]).get("apps", [])}
+            back = live & done_so_far
+            if back:
+                resurrected.append(f"epoch {n}: finished apps {sorted(back)[:5]} "
+                                   "scheduled again")
+        c.check("S5.9", "a finished application is never scheduled again "
+                        f"(checked against {len(ledgers)} per-epoch ledgers)",
+                not resurrected, "\n".join(resurrected[:5]))
+
     # flow-level: a flow that disappeared from the schedule must not come back.
     # The sequence MUST start at the initial table - a flow dropped between the
     # initial schedule and the first generated one is still a drop, and missing
     # that was a real defect caught by mutation testing.
     initial = bd / "traffic_pair.txt"
+    use_flow_proxy = not (ledgers and resumes)
     sequence: list[tuple[str, set]] = []
     if initial.is_file():
         sequence.append((initial.name, {(r["src"], r["dst"]) for r in read_traffic(initial)}))
@@ -137,8 +165,9 @@ def main() -> int:
             revived.append(f"{name}: {len(back)} previously-dropped flows returned, "
                            f"e.g. {sorted(back)[:3]}")
         prev = s
-    c.check("S5.9", "a flow removed from the schedule never returns",
-            not revived, "\n".join(revived[:5]))
+    if use_flow_proxy:
+        c.check("S5.9", "a flow removed from the schedule never returns",
+                not revived, "\n".join(revived[:5]))
 
     # --- injection budget bounded ----------------------------------------
     done_file = epoch_dir / "completed_apps.json"

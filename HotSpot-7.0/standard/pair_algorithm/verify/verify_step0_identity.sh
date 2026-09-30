@@ -1,0 +1,89 @@
+#!/bin/bash
+# STEP 0 - the restructured objective must reproduce the original algorithm.
+#
+# Run from pair_algorithm/:
+#     verify/verify_step0_identity.sh                     # graph.xml + graph3.xml
+#     verify/verify_step0_identity.sh ../applications/graph.xml
+#
+# Builds new_baseline.cpp (the frozen previous algorithm) and new.cpp, runs
+# both on identical inputs and requires byte-identical output:
+#   A. static mode, per graph           - the path compare_runs.sh's static arm uses
+#   B. resume mode, per graph           - the path every epoch of the dynamic arm uses
+#   C. a deliberately different objective must NOT match - proves A/B could fail
+#
+# Set SKIP_BUILD=1 to reuse existing binaries.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+
+GRAPHS=("$@")
+[ ${#GRAPHS[@]} -eq 0 ] && GRAPHS=(../applications/graph.xml ../applications/graph3.xml)
+OUT=verify_out/step0
+rm -rf "$OUT" && mkdir -p "$OUT"
+PASS=0; FAIL=0
+
+check() {   # check <label> <0|1>
+    if [ "$2" -eq 0 ]; then echo "  [PASS] $1"; PASS=$((PASS+1))
+    else echo "  [FAIL] $1"; FAIL=$((FAIL+1)); fi
+}
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+    echo "==> building baseline_program (new_baseline.cpp) and new_program (new.cpp)"
+    verify/build_mapper.sh new_baseline.cpp baseline_program || exit 1
+    verify/build_mapper.sh new.cpp new_program || exit 1
+fi
+
+run() {   # run <binary> <dest-dir> <args...>
+    local bin=$1 dest=$2; shift 2
+    mkdir -p "$dest"
+    env -u MAPPER_ALPHA -u MAPPER_BETA -u MAPPER_JIT \
+        "./$bin" "$@" > "$dest/stdout.log" 2> "$dest/stderr.log"
+    local rc=$?
+    cp mapping/test_traffic.txt mapping/task_ledger.json "$dest/" 2>/dev/null
+    return $rc
+}
+
+same() {   # same <dirA> <dirB>
+    cmp -s "$1/test_traffic.txt" "$2/test_traffic.txt" &&
+    cmp -s "$1/task_ledger.json" "$2/task_ledger.json"
+}
+
+for g in "${GRAPHS[@]}"; do
+    name=$(basename "$g" .xml)
+    echo
+    echo "==> $name"
+
+    # --- A. static --------------------------------------------------------
+    run baseline_program "$OUT/$name/static_baseline" "$g"; rb=$?
+    run new_program      "$OUT/$name/static_new"      "$g"; rn=$?
+    check "A static: both mappers exit cleanly (baseline=$rb new=$rn)" $(( rb || rn ))
+    same "$OUT/$name/static_baseline" "$OUT/$name/static_new"
+    check "A static: traffic table and ledger byte-identical ($(wc -l < "$OUT/$name/static_new/test_traffic.txt") rows)" $?
+
+    # --- B. resume --------------------------------------------------------
+    python3 verify/make_resume.py "$OUT/$name/static_baseline/task_ledger.json" \
+        "$OUT/$name/resume.txt"
+    RARGS=(--resume "$OUT/$name/resume.txt" --start 100 --epoch 100 --epoch-index 1)
+    run baseline_program "$OUT/$name/resume_baseline" "$g" "${RARGS[@]}"; rb=$?
+    run new_program      "$OUT/$name/resume_new"      "$g" "${RARGS[@]}"; rn=$?
+    check "B resume: both mappers exit cleanly (baseline=$rb new=$rn)" $(( rb || rn ))
+    same "$OUT/$name/resume_baseline" "$OUT/$name/resume_new"
+    check "B resume: traffic table and ledger byte-identical ($(wc -l < "$OUT/$name/resume_new/test_traffic.txt") rows)" $?
+
+    # explicit default weights must equal no weights at all
+    run new_program "$OUT/$name/resume_explicit" "$g" "${RARGS[@]}" --alpha 1 --beta 0
+    same "$OUT/$name/resume_baseline" "$OUT/$name/resume_explicit"
+    check "B resume: explicit --alpha 1 --beta 0 identical to baseline" $?
+
+    # --- C. non-vacuity ---------------------------------------------------
+    # alpha = -1 prefers the LARGEST footprint. If the objective is really
+    # wired into the search, placements must change; if they don't, A and B
+    # above prove nothing.
+    run new_program "$OUT/$name/resume_inverted" "$g" "${RARGS[@]}" --alpha -1
+    ! same "$OUT/$name/resume_baseline" "$OUT/$name/resume_inverted"
+    check "C a different objective (--alpha -1) changes placement" $?
+done
+
+echo
+echo "---- STEP 0: $PASS passed, $FAIL failed"
+echo "     outputs kept in $OUT/ for inspection"
+[ "$FAIL" -eq 0 ]

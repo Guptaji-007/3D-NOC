@@ -45,6 +45,32 @@ clock_t start, finish;
 // volumes would otherwise push a source past PIR_CEILING.
 double pir_scale = PIR;
 
+// ---- Placement objective (PLACEMENT_OBJECTIVE_PROPOSAL.md) ----------------
+// find_compact_mapping() scores every candidate placement as
+//
+//     cost = place_alpha * footprint + place_beta * heat
+//
+// footprint is the number of tiles the ox-plow sweep visited (the original,
+// and until now the only, criterion). heat is the sum over the candidate's
+// bricks of each brick's measured activity, normalised to [0,1] across the
+// mesh, so beta = 1 makes one fully-hot brick cost as much as one extra tile
+// of footprint. Heat only exists in resume mode, where the runtime reports
+// what actually happened; everywhere else it is zero.
+//
+// alpha = 1, beta = 0 reproduces the original algorithm exactly - that is the
+// identity check every later change is measured against.
+//
+// place_jit: in resume mode, leave an application unplaced until the epoch in
+// which its scheduled start falls, so its cores are chosen with that epoch's
+// measurements rather than fixed early.
+//
+// Set with --alpha/--beta/--jit, or MAPPER_ALPHA/MAPPER_BETA/MAPPER_JIT in the
+// environment (which is how they reach the mapper through Noxim and the
+// epoch generator without changing either).
+double place_alpha = 1.0;
+double place_beta = 0.0;
+bool place_jit = false;
+
 struct Application
 {
     int id;
@@ -72,6 +98,11 @@ struct Core
     float power_dynamic;
 
     int time_of_death;
+
+    // Measured activity of this tile over recent epochs, normalised to [0,1]
+    // against the hottest tile. Loaded from the resume file's H lines; zero
+    // when no measurement exists (static mode, or the first epoch).
+    double heat = 0.0;
 
     // Updated signature to take int instead of string
     void updateOcc(int freeness, int t_id, int blockedNess)
@@ -839,7 +870,8 @@ int calculate_starting_point(int numPairs, int mark)
 // nodes naturally land in the physical center of the swept area (The Star).
 vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
     vector<pair<Core*, Core*>> best_target_cores;
-    int min_oxplow_steps = 1e9; // Tracks the tightest/smallest footprint
+    int min_oxplow_steps = 1e9; // Footprint of the chosen candidate
+    double min_cost = 1e18;     // Objective of the chosen candidate
 
     if (numPairs == 0) return best_target_cores;
 
@@ -856,6 +888,7 @@ vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
                 
                 vector<pair<Core*, Core*>> current_target_cores;
                 int steps = 0;
+                double heat = 0.0; // sum of per-brick heat, each in [0,1]
                 
                 // Sweep in an ox-plow (zig-zag) pattern starting from (cx, cy)
                 // We sweep downwards, bounding our horizontal width by 'w'
@@ -878,14 +911,19 @@ vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
                             // Adaptive: Only map to it if it's completely free
                             if (c1->isFree && c1->isnotBlocked && c2->isFree && c2->isnotBlocked) {
                                 current_target_cores.push_back({c1, c2});
+                                heat += 0.5 * (c1->heat + c2->heat);
                             }
                         }
                     }
                 }
                 
-                // If we successfully found enough pairs, see if it is the tightest footprint so far
+                // Keep the candidate with the lowest objective. With
+                // alpha = 1, beta = 0 the cost equals steps exactly, so this is
+                // the original "tightest footprint" rule, ties included.
                 if (current_target_cores.size() == numPairs) {
-                    if (steps < min_oxplow_steps) {
+                    double cost = place_alpha * steps + place_beta * heat;
+                    if (cost < min_cost) {
+                        min_cost = cost;
                         min_oxplow_steps = steps;
                         best_target_cores = current_target_cores;
                     }
@@ -1268,12 +1306,14 @@ map<int, string> resume_status;             // app id -> done | running | pendin
 map<int, int> resume_placed_epoch;          // app id -> epoch its placement was made
 map<int, int> resume_remaining;             // app id -> leftover injection budget
 map<int, int> resume_origin;                // app id -> start cycle in the ORIGINAL schedule
+map<int, double> resume_heat;               // flat node id -> measured activity in [0,1]
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
 // needs no parser. Written by generate_epoch_traffic.py:
 //   S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
 //   P <app_id> <task_index> <flat_node_id>
+//   H <flat_node_id> <heat>     measured, smoothed tile activity in [0,1]
 bool load_resume(const char *path)
 {
     ifstream fin(path);
@@ -1312,6 +1352,13 @@ bool load_resume(const char *path)
             if (ss >> id >> task >> node)
                 resume_placement[id][task] = node;
         }
+        else if (tag == "H")
+        {
+            int node;
+            double heat;
+            if (ss >> node >> heat)
+                resume_heat[node] = heat;
+        }
     }
     return true;
 }
@@ -1320,6 +1367,19 @@ bool load_resume(const char *path)
 void apply_resume_state()
 {
     total_sim_time = resume_start_cycle;
+
+    // Measured tile activity feeds the heat term of the placement objective.
+    // Applied here rather than in load_resume() because the mesh is only
+    // initialised after the resume file has been read.
+    for (map<int, double>::iterator h = resume_heat.begin(); h != resume_heat.end(); ++h)
+    {
+        int node = h->first;
+        int z = node / (Gw * Gl);
+        int y = (node - z * Gw * Gl) / Gw;
+        int x = (node - z * Gw * Gl) % Gw;
+        if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
+            mesh[x][y][z].heat = h->second;
+    }
 
     for (size_t i = 0; i < apps.size(); i++)
     {
@@ -1390,10 +1450,28 @@ void apply_resume_state()
 // now is simply deferred to a later epoch, when more cores have been released.
 void pair_algorithm_resume(double &algo_time)
 {
+    int epoch_end = resume_start_cycle + resume_epoch_cycles;
     for (size_t i = 0; i < apps.size(); i++)
     {
         if (mapped[i])
             continue;
+
+        // Just-in-time placement: an application whose scheduled start lies
+        // beyond this epoch is left unplaced for now. Its cores are chosen in
+        // the epoch its turn actually arrives, with that epoch's view of the
+        // chip - instead of being fixed early (and, without JIT, re-placed at
+        // every boundary until it starts). The generator's registry keeps it
+        // pending, and charges it nothing, until then.
+        if (place_jit)
+        {
+            map<int, int>::iterator oit = resume_origin.find(apps[i].id);
+            if (oit != resume_origin.end() && oit->second >= epoch_end)
+            {
+                cout << "Waiting Application " << apps[i].id
+                     << " (starts at " << oit->second << ")" << endl;
+                continue;
+            }
+        }
 
         s = 0;
         vector<pair<int, int>> pairs = make_pairs(apps[i]);
@@ -1603,8 +1681,24 @@ int main(int argc, char *argv[])
     // Phase 3b: <graph.xml> [--resume <file> --start <cycle> --epoch <cycles>
     //                        --epoch-index <n>]
     const char *resume_file = NULL;
+    const char *dump_heat = NULL; // verification: write the loaded heat map
+    if (const char *e = getenv("MAPPER_ALPHA"))
+        place_alpha = atof(e);
+    if (const char *e = getenv("MAPPER_BETA"))
+        place_beta = atof(e);
+    if (const char *e = getenv("MAPPER_JIT"))
+        place_jit = atoi(e) != 0;
     for (int a = 1; a < argc; a++)
     {
+        if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
+            place_alpha = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--beta") && a + 1 < argc)
+            place_beta = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--jit"))
+            place_jit = true;
+        else if (!strcmp(argv[a], "--dump-heat") && a + 1 < argc)
+            dump_heat = argv[++a];
+        else
         if (!strcmp(argv[a], "--resume") && a + 1 < argc)
         {
             resume_file = argv[++a];
@@ -1628,6 +1722,11 @@ int main(int argc, char *argv[])
             return 1;
     }
 
+    bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit);
+    if (!default_objective)
+        cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
+             << " jit=" << place_jit << endl;
+
     graphsUpdating(argc, argv);
     compute_pir_scale();
     initiate();
@@ -1639,6 +1738,15 @@ int main(int argc, char *argv[])
         // No thermal pass here: this phase is not thermal-aware, and epoch
         // regeneration has to be fast enough to run between simulation chunks.
         apply_resume_state();
+        if (dump_heat)
+        {
+            ofstream hd(dump_heat);
+            for (int z = 0; z < Gh; z++)
+                for (int y = 0; y < Gl; y++)
+                    for (int x = 0; x < Gw; x++)
+                        hd << (x + y * Gw + z * Gw * Gl) << " "
+                           << mesh[x][y][z].heat << "\n";
+        }
         pair_algorithm_resume(algorithm_time_only);
     }
     else
@@ -1673,6 +1781,10 @@ int main(int argc, char *argv[])
                << ", \"total_nodes\": " << (Gw * Gl * Gh) << "},\n";
     taskLedger << "  \"pir_base\": " << pir_scale << ",\n";
     taskLedger << "  \"pir_ceiling\": " << PIR_CEILING << ",\n";
+    if (!default_objective)
+        taskLedger << "  \"objective\": {\"alpha\": " << place_alpha
+                   << ", \"beta\": " << place_beta
+                   << ", \"jit\": " << (place_jit ? 1 : 0) << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 

@@ -937,6 +937,26 @@ bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) con
 			 << ", \"received_packets\": " << received_packets
 			 << ", \"last_flit_cycle\": " << last_flit_cycle << "}";
 	}
+	fout << "\n  ],\n";
+
+	// Per-tile activity for the heat-aware placement objective. Cumulative
+	// dynamic energy of each router and of its core since reset (the counters
+	// are only cleared in the reset phase), so the generator takes epoch
+	// deltas itself. Static leakage is left out on purpose: it is the same on
+	// every tile and says nothing about which region is running hot.
+	fout << "  \"routers\": [\n";
+	first = true;
+	for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)
+	for (int y = 0; y < NoximGlobalParams::mesh_dim_y; y++)
+	for (int x = 0; x < NoximGlobalParams::mesh_dim_x; x++) {
+		NoximPower &pw = t[x][y][z]->r->stats.power;
+		if (!first)
+			fout << ",\n";
+		first = false;
+		fout << "    {\"node\": " << t[x][y][z]->r->local_id
+			 << ", \"router_dyn\": " << pw.getDynamicPower()
+			 << ", \"core_dyn\": " << pw.getCorePower() << "}";
+	}
 	fout << "\n  ]\n";
 	fout << "}\n";
 	return true;

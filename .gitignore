@@ -5,4 +5,6 @@ surya_results/
 results/
 tgff-3.5
 output.txt
+*.o
 *.grid.ttrace
+*.md

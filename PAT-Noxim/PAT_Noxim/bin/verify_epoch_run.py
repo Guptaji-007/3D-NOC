@@ -115,6 +115,24 @@ def main() -> int:
             prev[k] = f["received_packets"]
 
     # --- traffic files: shrinking, future-windowed, valid ------------------
+    # Per-epoch ownership and completion, when the generator recorded them.
+    # With these, "a finished app came back" is checked exactly; without them
+    # the fallback below infers ownership from the final ledger, which is
+    # stale for earlier epochs and misfires on just-in-time placement (an app
+    # that has not started yet legitimately leaves the table and returns).
+    ledger_of = {int(p.stem.split("_")[-1]): p
+                 for p in args.dir.glob("ledger_epoch_*.json")}
+    done_at = {}
+    for rp in args.dir.glob("resume_epoch_*.txt"):
+        done = set()
+        for line in rp.read_text().splitlines():
+            f = line.split()
+            if len(f) >= 3 and f[0] == "S" and f[2] == "done":
+                done.add(int(f[1]))
+        done_at[int(rp.stem.split("_")[-1])] = done
+    exact = bool(ledger_of) and bool(done_at)
+    done_so_far: set[int] = set()
+
     seen_apps_prev = None
     dropped_apps: set[int] = set()
     for path in traffics:
@@ -152,13 +170,22 @@ def main() -> int:
                         "every cycle and its later flows can never be selected")
 
         # completed applications must never come back, in ANY later epoch
-        revived = apps_here & dropped_apps
-        if revived:
-            errs.append(f"{path.name}: apps {sorted(revived)} reappeared "
-                        "after being dropped")
-        if seen_apps_prev is not None:
-            dropped_apps |= seen_apps_prev - apps_here
-        seen_apps_prev = apps_here
+        if exact and epoch_no in ledger_of:
+            apps_here = {int(a["id"]) for a in
+                         json.loads(ledger_of[epoch_no].read_text())["apps"]}
+            done_so_far |= done_at.get(epoch_no, set())
+            revived = apps_here & done_so_far
+            if revived:
+                errs.append(f"{path.name}: finished apps {sorted(revived)} "
+                            "scheduled again")
+        else:
+            revived = apps_here & dropped_apps
+            if revived:
+                errs.append(f"{path.name}: apps {sorted(revived)} reappeared "
+                            "after being dropped")
+            if seen_apps_prev is not None:
+                dropped_apps |= seen_apps_prev - apps_here
+            seen_apps_prev = apps_here
 
         print(f"{path.name}: {len(rows):5d} rows, window [{rows[0][4]}, {rows[0][5]}), "
               f"{len(apps_here)} apps active")

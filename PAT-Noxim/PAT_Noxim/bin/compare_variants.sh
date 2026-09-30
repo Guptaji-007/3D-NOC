@@ -1,0 +1,101 @@
+#!/bin/bash
+# Static vs several dynamic ALGORITHM VERSIONS on an identical workload and
+# identical seeds - the Noxim-level comparison for each implementation step.
+#
+#   ./compare_variants.sh [sim] [epoch] [graph.xml] [reps]
+#
+# Each variant is one line of VARIANTS below (or of the file $VARIANTS_FILE):
+#     <name> <mapper binary> <generator script> [KEY=VALUE ...]
+# The KEY=VALUE pairs are exported for that variant's runs; Noxim passes its
+# environment to the generator, which passes it to the mapper, so objective
+# settings (MAPPER_JIT, MAPPER_BETA, ...) need no Noxim change.
+#
+# Before running, build both mappers (from pair_algorithm/):
+#     verify/build_mapper.sh new_baseline.cpp baseline_program
+#     verify/build_mapper.sh new.cpp new_program
+set -uo pipefail
+
+SIM=${1:-auto}
+EPOCH=${2:-auto}
+BASE=$(cd "$(dirname "$0")/../../.." && pwd)
+BIN=$BASE/PAT-Noxim/PAT_Noxim/bin
+MAPDIR=$BASE/HotSpot-7.0/standard/pair_algorithm
+GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph3.xml}
+GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
+REPS=${4:-5}
+
+read -r -d '' DEFAULT_VARIANTS <<VAR
+prev    $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
+step1   $MAPDIR/new_program       generate_epoch_traffic.py
+jit     $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1
+jit_b1  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
+jit_b5  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=5
+VAR
+if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(cat "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi
+
+for d in "$BASE"/systemc-3.0.1/lib-*; do
+    [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"
+done
+cd "$BIN" || exit 1
+unset MAPPER_ALPHA MAPPER_BETA MAPPER_JIT
+
+for bin in $(echo "$VARIANTS" | awk 'NF {print $2}' | sort -u); do
+    [ -x "$bin" ] || { echo "missing mapper binary $bin - build it first (see header)"; exit 1; }
+done
+
+echo "workload : $GRAPH"
+echo "==> baseline mapping (static table shared by every run)"
+( cd "$MAPDIR" && ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
+cp "$MAPDIR/mapping/test_traffic.txt" traffic_baseline.txt
+cp "$MAPDIR/mapping/task_ledger.json" task_ledger_baseline.json
+
+HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
+if [ "$SIM" = "auto" ]; then
+    SIM=$(( HORIZON + HORIZON / 10 + 100 ))
+    [ "$SIM" -gt 5000000 ] && { echo "horizon $HORIZON too long for auto; pass an explicit sim"; exit 1; }
+fi
+if [ "$EPOCH" = "auto" ]; then
+    EPOCH=$(( SIM / 50 )); [ "$EPOCH" -lt 100 ] && EPOCH=100
+fi
+python3 check_horizon.py traffic_baseline.txt task_ledger_baseline.json "$SIM" | tail -3
+echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
+
+OUT=variants
+rm -rf "$OUT" && mkdir -p "$OUT/static"
+
+for rep in $(seq 1 "$REPS"); do
+    SEED=$(( 1000 + rep ))
+    echo "==> [seed $SEED] static"
+    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+        -traffic table traffic_baseline.txt > "$OUT/static/seed_$SEED.log" 2>&1
+
+    echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do
+        [ -z "$NAME" ] && continue
+        mkdir -p "$OUT/$NAME"
+        cp traffic_baseline.txt traffic_pair.txt
+        cp task_ledger_baseline.json task_ledger.json
+        rm -rf epoch_traffic && mkdir -p epoch_traffic
+        T0=$(date +%s)
+        env $ENVS ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+            -traffic table traffic_pair.txt \
+            -traffic_epoch_cycles "$EPOCH" \
+            -traffic_epoch_dir epoch_traffic \
+            -traffic_epoch_generator "$GEN" \
+            -traffic_epoch_ledger task_ledger.json \
+            -traffic_epoch_mapper "$MAPPER" \
+            -traffic_epoch_graph "$GRAPH" > "$OUT/$NAME/seed_$SEED.log" 2>&1
+        echo "wall_seconds $(( $(date +%s) - T0 ))" >> "$OUT/$NAME/seed_$SEED.log"
+        # keep what the loop analysis needs, not every table
+        mkdir -p "$OUT/$NAME/seed_$SEED"
+        cp epoch_traffic/arming_log.jsonl epoch_traffic/completed_apps.json \
+            "$OUT/$NAME/seed_$SEED/" 2>/dev/null
+        LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)
+        [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
+        python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
+        echo "    $NAME: $(grep -c 'Reloaded traffic epoch' "$OUT/$NAME/seed_$SEED.log") reloads, " \
+             "invariants $(tail -1 "$OUT/$NAME/seed_$SEED.invariants" | grep -o '[0-9]*/[0-9]*')"
+    done
+done
+
+echo
+python3 compare_variants.py "$OUT" --reference prev

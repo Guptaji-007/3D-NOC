@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Aggregate compare_variants.sh output: every algorithm version vs static and
+vs a reference version, paired by seed.
+
+    python3 compare_variants.py variants/ [--reference prev]
+
+For each metric and variant: the mean across seeds, the mean paired
+difference against the static run of the same seed, and against the
+reference variant of the same seed. '*' marks a difference larger than two
+standard errors (survives replication); 'ns' does not.
+
+Beyond Noxim's own report it adds, per dynamic variant:
+  wall s        simulation wall-clock, i.e. the cost of re-mapping every epoch
+  hotspot       hottest tile's dynamic energy / mean tile energy over the run,
+                from the last runtime state (needs the router export in Noxim);
+                lower = activity spread more evenly = fewer thermal hot spots
+  placements / deferrals / waits   from the generator's arming log
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from math import sqrt
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parse_results import parse_log  # noqa: E402
+
+METRICS = [
+    ("received flits", "flits"),
+    ("avg delay (cyc)", "avg delay"),
+    ("max delay (cyc)", "max delay"),
+    ("avg buffer wait (cyc)", "buffer wait"),
+    ("avg throughput", "throughput"),
+    ("total energy (J)", "energy"),
+    ("avg dynamic power", "dyn power"),
+    ("wall s", "wall s"),
+    ("hotspot", "hotspot"),
+]
+
+
+def extras(log: Path) -> dict:
+    out = {}
+    m = re.search(r"wall_seconds (\d+)", log.read_text(errors="replace"))
+    if m:
+        out["wall s"] = float(m.group(1))
+    run = log.with_suffix("")          # seed_N.log -> seed_N/
+    last = run / "last_state.json"
+    if last.is_file():
+        routers = json.loads(last.read_text()).get("routers") or []
+        e = [float(r["router_dyn"]) + float(r["core_dyn"]) for r in routers]
+        if e and sum(e) > 0:
+            out["hotspot"] = max(e) / (sum(e) / len(e))
+    arming = run / "arming_log.jsonl"
+    if arming.is_file():
+        recs = [json.loads(l) for l in arming.read_text().splitlines() if l.strip()]
+        out["placements"] = sum(len(r.get("placed", [])) for r in recs)
+        out["deferrals"] = sum(len(r.get("deferred", [])) for r in recs)
+        out["waits"] = sum(len(r.get("waiting", [])) for r in recs)
+    return out
+
+
+def load(root: Path) -> dict[str, dict[str, dict]]:
+    """variant -> seed -> metrics"""
+    data: dict[str, dict[str, dict]] = {}
+    for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
+        for log in sorted(vdir.glob("seed_*.log")):
+            seed = log.stem.split("_")[1]
+            m = parse_log(log)
+            m.update(extras(log))
+            data.setdefault(vdir.name, {})[seed] = m
+    return data
+
+
+def paired(a: dict, b: dict, key: str):
+    diffs, base = [], []
+    for seed in sorted(set(a) & set(b)):
+        x, y = a[seed].get(key), b[seed].get(key)
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            diffs.append(y - x)
+            base.append(x)
+    if not diffs or not any(base):
+        return None
+    n = len(diffs)
+    mean = sum(diffs) / n
+    sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
+    se = sd / sqrt(n) if n > 1 else 0.0
+    pct = mean / (sum(base) / n) * 100
+    if mean == 0:
+        sig = "="
+    elif n > 1 and (se == 0 or abs(mean) > 2 * se):
+        sig = "*"      # se == 0: the same non-zero difference in every seed
+    else:
+        sig = "ns"
+    return pct, sig
+
+
+def fmt(p):
+    return "-" if p is None else f"{p[0]:+.1f}% {p[1]}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--reference", default="prev")
+    args = ap.parse_args()
+
+    data = load(args.root)
+    static = data.pop("static", {})
+    ref = data.get(args.reference, {})
+    names = ([args.reference] if args.reference in data else []) + \
+        [n for n in data if n != args.reference]
+    seeds = len(static)
+    print(f"\n{seeds} seeds; each cell: mean | vs static | vs {args.reference}\n")
+
+    width = 14
+    print(f"{'':<14}" + "".join(f"{n:>{width * 2}}" for n in names))
+    for key, label in METRICS:
+        print(f"\n{label:<14}" + "".join(
+            f"{_mean(data[n], key):>{width * 2}}" for n in names))
+        print(f"{'  vs static':<14}" + "".join(
+            f"{fmt(paired(static, data[n], key)):>{width * 2}}" for n in names))
+        print(f"{'  vs ' + args.reference:<14}" + "".join(
+            f"{('-' if n == args.reference else fmt(paired(ref, data[n], key))):>{width * 2}}"
+            for n in names))
+
+    print(f"\n{'loop activity (mean per run)':<30}")
+    for key in ("placements", "deferrals", "waits"):
+        print(f"{key:<14}" + "".join(f"{_mean(data[n], key):>{width * 2}}" for n in names))
+
+    print("\n  * = paired difference > 2 standard errors (real effect)"
+          "\n ns = not separable from seed-to-seed noise"
+          "\n  = = identical in every seed")
+    gate = [n for n in names
+            if (p := paired(static, data[n], "received flits")) and abs(p[0]) > 5]
+    if gate:
+        print(f"\nWARNING: delivered volume differs from static by more than 5% for "
+              f"{gate}; their latency/energy rows are not a fair comparison.")
+    return 0
+
+
+def _mean(runs: dict, key: str) -> str:
+    vals = [m[key] for m in runs.values() if isinstance(m.get(key), (int, float))]
+    return f"{sum(vals) / len(vals):.4g}" if vals else "-"
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
