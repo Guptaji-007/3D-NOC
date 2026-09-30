@@ -12,6 +12,13 @@
 #   C. a deliberately different objective must NOT match - proves A/B could fail
 #
 # Set SKIP_BUILD=1 to reuse existing binaries.
+#
+# STATIC_FROM=<dir> skips the two static runs (A) - each runs HotSpot once per
+# scheduling round, ~20 min apiece on graph3 - and takes the static table and
+# ledger from <dir> instead (test_traffic.txt + task_ledger.json, or
+# traffic_baseline.txt + task_ledger_baseline.json as compare_runs.sh and
+# compare_variants.sh leave them in PAT_Noxim/bin). B and C still run; they
+# use resume mode, which has no HotSpot pass and takes seconds.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -53,11 +60,22 @@ for g in "${GRAPHS[@]}"; do
     echo "==> $name"
 
     # --- A. static --------------------------------------------------------
-    run baseline_program "$OUT/$name/static_baseline" "$g"; rb=$?
-    run new_program      "$OUT/$name/static_new"      "$g"; rn=$?
-    check "A static: both mappers exit cleanly (baseline=$rb new=$rn)" $(( rb || rn ))
-    same "$OUT/$name/static_baseline" "$OUT/$name/static_new"
-    check "A static: traffic table and ledger byte-identical ($(wc -l < "$OUT/$name/static_new/test_traffic.txt") rows)" $?
+    if [ -n "${STATIC_FROM:-}" ]; then
+        mkdir -p "$OUT/$name/static_baseline"
+        if [ -f "$STATIC_FROM/test_traffic.txt" ]; then
+            cp "$STATIC_FROM/test_traffic.txt" "$STATIC_FROM/task_ledger.json" "$OUT/$name/static_baseline/"
+        else
+            cp "$STATIC_FROM/traffic_baseline.txt" "$OUT/$name/static_baseline/test_traffic.txt"
+            cp "$STATIC_FROM/task_ledger_baseline.json" "$OUT/$name/static_baseline/task_ledger.json"
+        fi
+        echo "  [SKIP] A static: reusing $(wc -l < "$OUT/$name/static_baseline/test_traffic.txt") rows from $STATIC_FROM (quick mode)"
+    else
+        run baseline_program "$OUT/$name/static_baseline" "$g"; rb=$?
+        run new_program      "$OUT/$name/static_new"      "$g"; rn=$?
+        check "A static: both mappers exit cleanly (baseline=$rb new=$rn)" $(( rb || rn ))
+        same "$OUT/$name/static_baseline" "$OUT/$name/static_new"
+        check "A static: traffic table and ledger byte-identical ($(wc -l < "$OUT/$name/static_new/test_traffic.txt") rows)" $?
+    fi
 
     # --- B. resume --------------------------------------------------------
     python3 verify/make_resume.py "$OUT/$name/static_baseline/task_ledger.json" \

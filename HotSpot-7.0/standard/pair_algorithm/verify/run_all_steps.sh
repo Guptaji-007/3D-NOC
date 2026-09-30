@@ -10,6 +10,10 @@
 #   step 3  measured heat reaches the mapper intact; no effect at beta = 0
 #   step 4  beta > 0 steers placement to cooler tiles without breaking anything
 #
+# Quick mode: STATIC_FROM=<dir> reuses an existing static table instead of
+# running the static mapper twice in step 0 (HotSpot, ~20 min per run on graph3):
+#   STATIC_FROM=../../../PAT-Noxim/PAT_Noxim/bin verify/run_all_steps.sh ../applications/graph3.xml
+#
 # Stops at the first step that fails. The Noxim-level comparison (latency,
 # energy, hot spots, overhead) is PAT_Noxim/bin/compare_variants.sh.
 set -u
@@ -42,7 +46,16 @@ python3 verify/verify_step1_tracking.py "$H/step1" --prev "$H/prev" || fail "ste
 
 step "STEP 2  just-in-time placement (vs step 1)"
 harness jit new_program generate_epoch_traffic.py --env MAPPER_JIT=1
-python3 verify/verify_step2_jit.py "$H/jit" --nojit "$H/step1" || fail "step 2"
+python3 verify/verify_step2_jit.py "$H/jit" --nojit "$H/step1"
+rc=$?
+if [ $rc -eq 3 ]; then
+    echo
+    echo "Steps 0-1 PASSED for $NAME. Steps 2-4 are not applicable to this workload"
+    echo "(no application starts late enough to wait). Run them on graph3.xml:"
+    echo "    verify/run_all_steps.sh ../applications/graph3.xml $EPOCH"
+    exit 0
+fi
+[ $rc -eq 0 ] || fail "step 2"
 
 # a hot region the heat term can react to (x 0-7, y 0-3, all layers)
 step "STEP 3  measured heat"

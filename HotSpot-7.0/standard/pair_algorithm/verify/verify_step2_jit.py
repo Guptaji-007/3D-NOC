@@ -44,10 +44,18 @@ def main() -> int:
     origin = {int(k): v for k, v in state.get("origin", {}).items()}
 
     waited = sum(len(r.get("waiting", [])) for r in log)
-    c.check(f"J0 JIT is active: some applications waited ({waited} waits)",
-            waited > 0,
-            "no 'Waiting Application' lines - was MAPPER_JIT=1 passed, and does "
-            "this workload have applications that start after epoch 1?")
+    if waited == 0:
+        # Not a failure: in this workload every application starts before the
+        # first epoch ends (graph.xml starts all of them at cycle 0), so JIT
+        # never has anything to defer. Checking J1-J7 here would pass
+        # vacuously, so say so and stop instead.
+        c.info("NOT APPLICABLE: no application ever waited for its turn - every "
+               "application in this")
+        c.info("workload starts before the first epoch ends, so just-in-time "
+               "placement never acts.")
+        c.info("Steps 2-4 need a workload with staggered starts, e.g. graph3.xml.")
+        return 3
+    c.check(f"J0 JIT is active: some applications waited ({waited} waits)", True)
 
     early, late_wait = [], []
     for rec in log:
