@@ -1,6 +1,6 @@
 #!/bin/bash
-# Static vs several dynamic ALGORITHM VERSIONS on an identical workload and
-# identical seeds - the Noxim-level comparison for each implementation step.
+# STATIC vs DYNAMIC vs DYNAMIC + JIT + heat (beta = 1), same workload, same seeds.
+# (More versions can be compared by listing them in $VARIANTS_FILE.)
 #
 #   ./compare_variants.sh [sim] [epoch] [graph.xml] [reps]
 #
@@ -25,11 +25,8 @@ GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
 REPS=${4:-5}
 
 read -r -d '' DEFAULT_VARIANTS <<VAR
-prev    $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
-step1   $MAPDIR/new_program       generate_epoch_traffic.py
-jit     $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1
-jit_b1  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
-jit_b5  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=5
+dynamic       $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
+dynamic_heat  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
 VAR
 if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(cat "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi
 
@@ -98,4 +95,4 @@ for rep in $(seq 1 "$REPS"); do
 done
 
 echo
-python3 compare_variants.py "$OUT" --reference prev
+python3 compare_variants.py "$OUT"

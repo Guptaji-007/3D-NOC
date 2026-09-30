@@ -101,14 +101,68 @@ def fmt(p):
     return "-" if p is None else f"{p[0]:+.1f}% {p[1]}"
 
 
+SIMPLE = [
+    ("received flits", "delivered flits"),
+    ("avg delay (cyc)", "avg delay (cyc)"),
+    ("max delay (cyc)", "max delay (cyc)"),
+    ("avg buffer wait (cyc)", "buffer wait (cyc)"),
+    ("avg throughput", "throughput"),
+    ("total energy (J)", "energy (J)"),
+    ("avg dynamic power", "dynamic power"),
+    ("hotspot", "hotspot (max/mean)"),
+]
+
+
+def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
+    """static | dynamic | dynamic + JIT + heat, and the three differences."""
+    print(f"\n{seeds} seeds, paired by seed.  * = real effect, "
+          "ns = within noise, = identical\n")
+    head = (f"{'':<20}{'STATIC':>12}{'DYNAMIC':>12}{'DYN+HEAT':>12}"
+            f"{'dyn vs static':>17}{'heat vs static':>17}{'heat vs dyn':>15}")
+    print(head)
+    print("-" * len(head))
+    for key, label in SIMPLE:
+        print(f"{label:<20}{_mean(static, key):>12}{_mean(dyn, key):>12}"
+              f"{_mean(heat, key):>12}"
+              f"{fmt(paired(static, dyn, key)):>17}"
+              f"{fmt(paired(static, heat, key)):>17}"
+              f"{fmt(paired(dyn, heat, key)):>15}")
+    print("\nDYNAMIC  = epoch regeneration, apps keep their static placement")
+    print("DYN+HEAT = dynamic + just-in-time placement + heat term (beta = 1)")
+    print("hotspot  = hottest tile's energy / average tile's energy (lower = "
+          "fewer hot spots;\n           dynamic runs only - static exports no "
+          "per-tile data)")
+    gate = paired(static, heat, "received flits")
+    if gate and abs(gate[0]) > 5:
+        print("\nWARNING: delivered volume differs from static by more than 5%; "
+              "the other rows are not a fair comparison.")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("root", type=Path)
-    ap.add_argument("--reference", default="prev")
+    ap.add_argument("--reference", default="dynamic",
+                    help="variant the others are compared against")
+    ap.add_argument("--only",
+                    help="comma-separated variants to show; with exactly two "
+                         "(dynamic, dynamic+heat) the simple 3-column view is used")
     args = ap.parse_args()
 
     data = load(args.root)
     static = data.pop("static", {})
+    if args.only:
+        keep = [v.strip() for v in args.only.split(",")]
+        missing = [v for v in keep if v not in data]
+        if missing:
+            print(f"no results for {missing}; have {sorted(data)}")
+            return 1
+        data = {v: data[v] for v in keep}
+    if len(data) == 2:
+        dyn_name, heat_name = list(data)
+        print_simple(static, data[dyn_name], data[heat_name], len(static))
+        return 0
+    if args.reference not in data and "prev" in data:
+        args.reference = "prev"
     ref = data.get(args.reference, {})
     names = ([args.reference] if args.reference in data else []) + \
         [n for n in data if n != args.reference]
