@@ -70,6 +70,15 @@ double pir_scale = PIR;
 double place_alpha = 1.0;
 double place_beta = 0.0;
 bool place_jit = false;
+// Step 8: congestion weight. A candidate's congestion is the measured router
+// load averaged over its bounding box (on both of its layers) - under XY
+// routing an application's internal traffic stays inside that box - scaled
+// by the number of bricks so it is on the same footing as heat.
+double place_gamma = 0.0;
+// Step 7: hot-tile gate. Tiles whose measured (neighbourhood) heat is at or
+// above this fraction of the hottest tile are not offered for placement - the
+// live counterpart of the static path's TEMP_THRESHOLD block. 0 = off.
+double place_heat_gate = 0.0;
 
 struct Application
 {
@@ -103,6 +112,10 @@ struct Core
     // against the hottest tile. Loaded from the resume file's H lines; zero
     // when no measurement exists (static mode, or the first epoch).
     double heat = 0.0;
+
+    // Measured traffic through this tile's router over recent epochs,
+    // normalised to [0,1]. From the resume file's C lines; zero otherwise.
+    double congestion = 0.0;
 
     // Updated signature to take int instead of string
     void updateOcc(int freeness, int t_id, int blockedNess)
@@ -922,6 +935,24 @@ vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
                 // the original "tightest footprint" rule, ties included.
                 if (current_target_cores.size() == numPairs) {
                     double cost = place_alpha * steps + place_beta * heat;
+                    if (place_gamma != 0.0) {
+                        int x0 = Gw, x1 = -1, y0 = Gl, y1 = -1;
+                        for (size_t b = 0; b < current_target_cores.size(); b++) {
+                            Core *c = current_target_cores[b].first;
+                            x0 = min(x0, c->x); x1 = max(x1, c->x);
+                            y0 = min(y0, c->y); y1 = max(y1, c->y);
+                        }
+                        double load = 0.0;
+                        int cells = 0;
+                        for (int yy = y0; yy <= y1; yy++)
+                            for (int xx = x0; xx <= x1; xx++)
+                                for (int zz = z; zz <= z + 1; zz++) {
+                                    load += mesh[xx][yy][zz].congestion;
+                                    cells++;
+                                }
+                        if (cells > 0)
+                            cost += place_gamma * numPairs * (load / cells);
+                    }
                     if (cost < min_cost) {
                         min_cost = cost;
                         min_oxplow_steps = steps;
@@ -1307,6 +1338,7 @@ map<int, int> resume_placed_epoch;          // app id -> epoch its placement was
 map<int, int> resume_remaining;             // app id -> leftover injection budget
 map<int, int> resume_origin;                // app id -> start cycle in the ORIGINAL schedule
 map<int, double> resume_heat;               // flat node id -> measured activity in [0,1]
+map<int, double> resume_congestion;         // flat node id -> measured router load in [0,1]
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
@@ -1314,6 +1346,7 @@ map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node
 //   S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
 //   P <app_id> <task_index> <flat_node_id>
 //   H <flat_node_id> <heat>     measured, smoothed tile activity in [0,1]
+//   C <flat_node_id> <load>     measured, smoothed router load in [0,1]
 bool load_resume(const char *path)
 {
     ifstream fin(path);
@@ -1359,6 +1392,13 @@ bool load_resume(const char *path)
             if (ss >> node >> heat)
                 resume_heat[node] = heat;
         }
+        else if (tag == "C")
+        {
+            int node;
+            double load;
+            if (ss >> node >> load)
+                resume_congestion[node] = load;
+        }
     }
     return true;
 }
@@ -1378,7 +1418,23 @@ void apply_resume_state()
         int y = (node - z * Gw * Gl) / Gw;
         int x = (node - z * Gw * Gl) % Gw;
         if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
+        {
             mesh[x][y][z].heat = h->second;
+            // Hot-tile gate: keep new placements off tiles running near the
+            // hottest. Only free-core selection checks isnotBlocked, so
+            // running applications are unaffected.
+            if (place_heat_gate > 0.0 && h->second >= place_heat_gate)
+                mesh[x][y][z].isnotBlocked = 0;
+        }
+    }
+    for (map<int, double>::iterator c = resume_congestion.begin(); c != resume_congestion.end(); ++c)
+    {
+        int node = c->first;
+        int z = node / (Gw * Gl);
+        int y = (node - z * Gw * Gl) / Gw;
+        int x = (node - z * Gw * Gl) % Gw;
+        if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
+            mesh[x][y][z].congestion = c->second;
     }
 
     for (size_t i = 0; i < apps.size(); i++)
@@ -1682,12 +1738,17 @@ int main(int argc, char *argv[])
     //                        --epoch-index <n>]
     const char *resume_file = NULL;
     const char *dump_heat = NULL; // verification: write the loaded heat map
+    const char *dump_congestion = NULL;
     if (const char *e = getenv("MAPPER_ALPHA"))
         place_alpha = atof(e);
     if (const char *e = getenv("MAPPER_BETA"))
         place_beta = atof(e);
     if (const char *e = getenv("MAPPER_JIT"))
         place_jit = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_GAMMA"))
+        place_gamma = atof(e);
+    if (const char *e = getenv("MAPPER_HEAT_GATE"))
+        place_heat_gate = atof(e);
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
@@ -1698,6 +1759,12 @@ int main(int argc, char *argv[])
             place_jit = true;
         else if (!strcmp(argv[a], "--dump-heat") && a + 1 < argc)
             dump_heat = argv[++a];
+        else if (!strcmp(argv[a], "--dump-congestion") && a + 1 < argc)
+            dump_congestion = argv[++a];
+        else if (!strcmp(argv[a], "--gamma") && a + 1 < argc)
+            place_gamma = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--heat-gate") && a + 1 < argc)
+            place_heat_gate = atof(argv[++a]);
         else
         if (!strcmp(argv[a], "--resume") && a + 1 < argc)
         {
@@ -1722,9 +1789,11 @@ int main(int argc, char *argv[])
             return 1;
     }
 
-    bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit);
+    bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
+                              && place_gamma == 0.0 && place_heat_gate == 0.0);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
+             << " gamma=" << place_gamma << " gate=" << place_heat_gate
              << " jit=" << place_jit << endl;
 
     graphsUpdating(argc, argv);
@@ -1746,6 +1815,15 @@ int main(int argc, char *argv[])
                     for (int x = 0; x < Gw; x++)
                         hd << (x + y * Gw + z * Gw * Gl) << " "
                            << mesh[x][y][z].heat << "\n";
+        }
+        if (dump_congestion)
+        {
+            ofstream cd(dump_congestion);
+            for (int z = 0; z < Gh; z++)
+                for (int y = 0; y < Gl; y++)
+                    for (int x = 0; x < Gw; x++)
+                        cd << (x + y * Gw + z * Gw * Gl) << " "
+                           << mesh[x][y][z].congestion << "\n";
         }
         pair_algorithm_resume(algorithm_time_only);
     }
@@ -1784,6 +1862,8 @@ int main(int argc, char *argv[])
     if (!default_objective)
         taskLedger << "  \"objective\": {\"alpha\": " << place_alpha
                    << ", \"beta\": " << place_beta
+                   << ", \"gamma\": " << place_gamma
+                   << ", \"heat_gate\": " << place_heat_gate
                    << ", \"jit\": " << (place_jit ? 1 : 0) << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;

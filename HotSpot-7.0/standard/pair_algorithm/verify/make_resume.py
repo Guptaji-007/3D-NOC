@@ -25,6 +25,14 @@ def main() -> int:
                     help="add H lines: one hot corner of the mesh")
     ap.add_argument("--start", type=int, default=100,
                     help="resume cycle the statuses are taken at")
+    ap.add_argument("--congestion", action="store_true",
+                    help="add C lines: the left half of the mesh congested - "
+                         "where the compact search naturally places first, so "
+                         "the congestion term has something to steer away from")
+    ap.add_argument("--hot-block", action="store_true",
+                    help="H lines with one small hot block (2x2 on every layer) "
+                         "in the middle of the mesh, everything else cold - for "
+                         "the neighbourhood test")
     args = ap.parse_args()
 
     ledger = json.load(open(args.ledger))
@@ -51,6 +59,16 @@ def main() -> int:
                 continue
             for tn in app.get("task_nodes", []):
                 out.write(f"P {app['id']} {tn['task']} {tn['node']}\n")
+        if args.congestion:
+            for node in range(total):
+                x = node % gw
+                out.write(f"C {node} {1.0 if x < gw // 2 else 0.05}\n")
+        if args.hot_block:
+            cx, cy = gw // 2, gl // 2
+            for node in range(total):
+                x, y = node % gw, (node // gw) % gl
+                hot = cx - 1 <= x <= cx and cy - 1 <= y <= cy
+                out.write(f"H {node} {1.0 if hot else 0.0}\n")
         if args.heat:
             # hot where x < gw/2 and y < gl/2, on every layer
             for node in range(total):

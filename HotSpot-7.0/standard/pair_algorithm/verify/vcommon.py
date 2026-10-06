@@ -10,6 +10,7 @@ class Checker:
     def __init__(self, title: str):
         self.title = title
         self.passed = self.failed = 0
+        self.effects: list[tuple[str, bool]] = []
         print(f"\n==== {title} ====")
 
     def check(self, label: str, ok: bool, detail: str = "") -> bool:
@@ -23,11 +24,28 @@ class Checker:
             self.failed += 1
         return ok
 
+    def effect(self, label: str, ok: bool, detail: str = "") -> bool:
+        """A research outcome, not a correctness property: does the term do
+        what it is meant to ON THIS WORKLOAD. Reported, never a failure -
+        a negative result is a finding, not a bug, and must not be tuned
+        away to make a check pass."""
+        mark = "EFFECT: yes" if ok else "EFFECT: no "
+        print(f"  [{mark}] {label}")
+        if not ok and detail:
+            for line in str(detail).splitlines()[:6]:
+                print(f"         {line}")
+        self.effects.append((label, ok))
+        return ok
+
     def info(self, text: str) -> None:
         print(f"         {text}")
 
     def done(self) -> int:
-        print(f"---- {self.title}: {self.passed} passed, {self.failed} failed")
+        eff = ""
+        if self.effects:
+            yes = sum(1 for _, ok in self.effects if ok)
+            eff = f"; effect {yes}/{len(self.effects)} confirmed"
+        print(f"---- {self.title}: {self.passed} passed, {self.failed} failed{eff}")
         return 0 if self.failed == 0 else 1
 
 
@@ -103,3 +121,45 @@ def ledger_nodes(ledger: dict) -> dict[int, list[int]]:
     """app id -> physical nodes its tasks occupy"""
     return {int(a["id"]): [tn["node"] for tn in a.get("task_nodes", [])]
             for a in ledger.get("apps", [])}
+
+
+def run_mapper(mapper: Path, graph: Path, resume: Path, extra: list[str],
+               start: int = 100, epoch: int = 100, index: int = 1):
+    """Run the mapper on one resume epoch, as the generator would.
+    Returns (traffic table bytes, ledger dict, stdout)."""
+    import os
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MAPPER_")}
+    r = subprocess.run([str(mapper.resolve()), str(graph.resolve()),
+                        "--resume", str(Path(resume).resolve()),
+                        "--start", str(start), "--epoch", str(epoch),
+                        "--epoch-index", str(index), *extra],
+                       cwd=mapper.resolve().parent, env=env,
+                       capture_output=True, text=True, check=True)
+    m = mapper.resolve().parent / "mapping"
+    return ((m / "test_traffic.txt").read_bytes(),
+            json.loads((m / "task_ledger.json").read_text()), r.stdout)
+
+
+def placement_problems(ledger: dict, pinned: dict) -> list[str]:
+    """Cores held by two applications whose windows overlap in time, and
+    running applications that were moved off their pinned cores."""
+    span = {a["id"]: (min(e["window_on"] for e in a["edges"]),
+                      max(e["window_off"] for e in a["edges"]))
+            for a in ledger["apps"] if a["edges"]}
+    users, out = {}, []
+    for a in ledger["apps"]:
+        for tn in a["task_nodes"]:
+            users.setdefault(tn["node"], []).append(a["id"])
+    for node, ids in users.items():
+        for i, x in enumerate(ids):
+            for y in ids[i + 1:]:
+                if x in span and y in span and \
+                        span[x][0] < span[y][1] and span[y][0] < span[x][1]:
+                    out.append(f"node {node}: apps {x} and {y} overlap in time")
+    for a in ledger["apps"]:
+        want = pinned.get(a["id"])
+        if want is not None and \
+                {tn["task"]: tn["node"] for tn in a["task_nodes"]} != want:
+            out.append(f"running app {a['id']} was moved")
+    return out

@@ -9,6 +9,10 @@
 #   step 2  just-in-time placement: nothing placed early, nothing lost
 #   step 3  measured heat reaches the mapper intact; no effect at beta = 0
 #   step 4  beta > 0 steers placement to cooler tiles without breaking anything
+#   step 6  a shorter epoch places more applications live
+#   step 7  neighbourhood-aware heat; the hot-tile gate keeps new apps off hot tiles
+#   step 8  gamma > 0 steers placement away from congested routers
+#   all on  every term together still conserves volume and completes
 #
 # Quick mode: STATIC_FROM=<dir> reuses an existing static table instead of
 # running the static mapper twice in step 0 (HotSpot, ~20 min per run on graph3):
@@ -67,6 +71,27 @@ harness jit_hot_b5 new_program generate_epoch_traffic.py --env MAPPER_JIT=1 --en
 python3 verify/verify_step4_beta.py --mapper ./new_program --baseline-mapper ./baseline_program \
     --graph "$GRAPH" --ledger "$BASE/task_ledger.json" \
     --run-beta0 "$H/jit_hot_b0" --run-beta "$H/jit_hot_b5" || fail "step 4"
+
+LEDGER="$BASE/task_ledger.json"
+
+step "STEP 6  live placement vs epoch length"
+SHORT=$(( EPOCH / 2 ))
+harness jit_short new_program generate_epoch_traffic.py --env MAPPER_JIT=1 --epoch "$SHORT"
+python3 verify/verify_step6_live.py "$H/jit" "$H/jit_short" || fail "step 6"
+
+step "STEP 7  neighbourhood heat + hot-tile gate"
+python3 verify/verify_step7_neighbourhood.py --mapper ./new_program --graph "$GRAPH" \
+    --ledger "$LEDGER" --generator "$GEN/generate_epoch_traffic.py" || fail "step 7"
+
+step "STEP 8  congestion term"
+python3 verify/verify_step8_congestion.py --mapper ./new_program --graph "$GRAPH" \
+    --ledger "$LEDGER" --run "$H/jit_hot_b0" || fail "step 8"
+
+step "ALL TERMS ON  end-to-end"
+harness all_on new_program generate_epoch_traffic.py --epoch "$SHORT" --hotspot 0,7,0,3 \
+    --env MAPPER_JIT=1 --env MAPPER_BETA=1 --env MAPPER_GAMMA=1 \
+    --env MAPPER_HEAT_LATERAL=0.5 --env MAPPER_HEAT_VERTICAL=0.5 --env MAPPER_HEAT_GATE=0.9
+python3 verify/verify_step1_tracking.py "$H/all_on" || fail "all terms on"
 
 echo
 echo "ALL STEPS PASSED for $NAME. Next: the Noxim-level comparison,"

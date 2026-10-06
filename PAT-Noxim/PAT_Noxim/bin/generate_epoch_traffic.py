@@ -299,7 +299,7 @@ def load_epoch_state(path: Path) -> dict:
     charges against its budget.
     """
     empty = {"done": set(), "armed": {}, "origin": {}, "runtime": {},
-             "heat": {}}
+             "heat": {}, "congestion": {}}
     if not path.is_file():
         return empty
     try:
@@ -310,6 +310,8 @@ def load_epoch_state(path: Path) -> dict:
             "origin": {int(k): int(v) for k, v in data.get("origin", {}).items()},
             "runtime": {int(k): int(v) for k, v in data.get("runtime", {}).items()},
             "heat": {int(k): float(v) for k, v in data.get("heat", {}).items()},
+            "congestion": {int(k): float(v)
+                           for k, v in data.get("congestion", {}).items()},
         }
     except (ValueError, AttributeError) as error:
         raise ValueError(f"{path}: unreadable epoch-state file") from error
@@ -323,7 +325,8 @@ def save_epoch_state(path: Path, state: dict) -> None:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump({"done": sorted(state["done"]),
                        **{key: {str(k): v for k, v in sorted(state[key].items())}
-                          for key in ("armed", "origin", "runtime", "heat")}},
+                          for key in ("armed", "origin", "runtime", "heat",
+                                      "congestion")}},
                       handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -390,6 +393,63 @@ def measured_heat(history: list[dict], previous: dict[int, float],
     return ema
 
 
+def spread_heat(heat: dict[int, float], mesh: dict, lateral: float,
+                vertical: float) -> dict[int, float]:
+    """Neighbourhood-aware heat (step 7).
+
+    A tile's temperature depends on its neighbours too: heat flows sideways
+    within a layer and, in a 3D stack, up and down through the layers. Each
+    tile's effective heat is therefore its own measured activity plus a share
+    of its neighbours':
+
+        eff(n) = h(n) + lateral  * (sum of h over in-layer neighbours) / 4
+                      + vertical * (sum of h over the tiles above and below) / 2
+
+    The divisors are fixed rather than the number of neighbours that exist: a
+    tile on the chip's edge or on the top/bottom layer genuinely has fewer
+    neighbours heating it, and averaging over only the existing ones would
+    count a single neighbour at double strength there.
+
+    With both weights 0 this returns the input unchanged, so step 3's heat is
+    reproduced exactly.
+    """
+    if lateral == 0 and vertical == 0:
+        return dict(heat)
+    gw, gl, gh = mesh["gw"], mesh["gl"], mesh["gh"]
+    out = {}
+    for n, h in heat.items():
+        x, y, z = n % gw, (n // gw) % gl, n // (gw * gl)
+        lat = [heat.get(a + b * gw + z * gw * gl, 0.0)
+               for a, b in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
+               if 0 <= a < gw and 0 <= b < gl]
+        ver = [heat.get(x + y * gw + c * gw * gl, 0.0)
+               for c in (z + 1, z - 1) if 0 <= c < gh]
+        out[n] = h + lateral * sum(lat) / 4.0 + vertical * sum(ver) / 2.0
+    return out
+
+
+def measured_congestion(history: list[dict], previous: dict[int, float],
+                        smoothing: float) -> dict[int, float]:
+    """Per-router traffic load for the congestion term (step 8).
+
+    Router dynamic energy comes from moving flits (buffer writes/reads,
+    crossbar, links), so its per-epoch increase measures how much traffic
+    passed through each router. Smoothed the same way as heat. Kept separate
+    from heat because it is used differently: heat is judged on the tiles an
+    application would occupy, congestion on the routers its traffic would
+    cross.
+    """
+    snapshots = [h["routers"] for h in history if h.get("routers")]
+    if not snapshots:
+        return {}
+    now = {int(r["node"]): float(r["router_dyn"]) for r in snapshots[-1]}
+    before = ({int(r["node"]): float(r["router_dyn"]) for r in snapshots[-2]}
+              if len(snapshots) > 1 else {})
+    return {n: smoothing * max(0.0, v - before.get(n, 0.0))
+               + (1.0 - smoothing) * previous.get(n, max(0.0, v - before.get(n, 0.0)))
+            for n, v in now.items()}
+
+
 def normalise(values: dict[int, float]) -> dict[int, float]:
     top = max(values.values(), default=0.0)
     return {k: (v / top if top > 0 else 0.0) for k, v in values.items()}
@@ -439,12 +499,14 @@ def read_traffic_rows(path: Path) -> list[tuple]:
 def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
                       epoch_index: int, remaining: dict[int, int],
                       origin: dict[int, int],
-                      heat: dict[int, float] | None = None) -> None:
+                      heat: dict[int, float] | None = None,
+                      congestion: dict[int, float] | None = None) -> None:
     """Line-oriented handoff to the mapper's --resume mode.
 
         S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
         P <app_id> <task_index> <flat_node_id>
         H <flat_node_id> <heat in [0,1]>
+        C <flat_node_id> <router load in [0,1]>
 
     Placements are emitted only for running applications: those are pinned
     exactly where they are so in-flight transfers are never disturbed. Done
@@ -477,6 +539,10 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
         # it when its heat weight (beta) is non-zero.
         for node, value in sorted((heat or {}).items()):
             handle.write(f"H {node} {value:.6f}\n")
+        # Measured, smoothed, normalised router load; used only when the
+        # mapper's congestion weight (gamma) is non-zero.
+        for node, value in sorted((congestion or {}).items()):
+            handle.write(f"C {node} {value:.6f}\n")
 
 
 def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
@@ -713,8 +779,16 @@ def main() -> int:
         resume_file.parent.mkdir(parents=True, exist_ok=True)
         durable["heat"] = measured_heat(history, durable["heat"],
                                         args.heat_smoothing)
+        durable["congestion"] = measured_congestion(
+            history, durable["congestion"], args.heat_smoothing)
+        # Neighbourhood spreading (step 7) is applied to what the mapper sees,
+        # not to the stored average, so the smoothing stays a pure time filter.
+        lateral = float(os.environ.get("MAPPER_HEAT_LATERAL", "0") or 0)
+        vertical = float(os.environ.get("MAPPER_HEAT_VERTICAL", "0") or 0)
+        effective = spread_heat(durable["heat"], ledger["mesh"], lateral, vertical)
         write_resume_file(resume_file, ledger, status, epoch_index, remaining,
-                          origin, normalise(durable["heat"]))
+                          origin, normalise(effective),
+                          normalise(durable["congestion"]))
 
         def keep_previous_table(reason: str) -> int:
             # Noxim keeps the previous table when generation fails, so the

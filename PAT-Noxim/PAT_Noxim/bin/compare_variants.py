@@ -33,12 +33,15 @@ METRICS = [
     ("avg delay (cyc)", "avg delay"),
     ("max delay (cyc)", "max delay"),
     ("avg buffer wait (cyc)", "buffer wait"),
-    ("makespan (cyc)", "makespan"),
     ("avg throughput", "throughput"),
     ("total energy (J)", "energy"),
     ("avg dynamic power", "dyn power"),
+    ("makespan (cyc)", "makespan"),
+    ("peak tile power", "peak tile P"),
+    ("peak region power", "peak region P"),
+    ("peak hotspot ratio", "hotspot ratio"),
+    ("placements", "placed live"),
     ("wall s", "wall s"),
-    ("hotspot", "hotspot"),
 ]
 
 
@@ -54,6 +57,12 @@ def extras(log: Path) -> dict:
         e = [float(r["router_dyn"]) + float(r["core_dyn"]) for r in routers]
         if e and sum(e) > 0:
             out["hotspot"] = max(e) / (sum(e) / len(e))
+    hot = run / "hotspot.json"
+    if hot.is_file():
+        h = json.loads(hot.read_text())
+        for key in ("peak tile power", "peak region power", "peak hotspot ratio"):
+            if isinstance(h.get(key), (int, float)):
+                out[key] = h[key]
     arming = run / "arming_log.jsonl"
     if arming.is_file():
         recs = [json.loads(l) for l in arming.read_text().splitlines() if l.strip()]
@@ -89,7 +98,9 @@ def paired(a: dict, b: dict, key: str):
     sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
     se = sd / sqrt(n) if n > 1 else 0.0
     pct = mean / (sum(base) / n) * 100
-    if mean == 0:
+    if n == 1:
+        sig = "1seed"  # one sample: no spread, so significance is undefined
+    elif mean == 0:
         sig = "="
     elif n > 1 and (se == 0 or abs(mean) > 2 * se):
         sig = "*"      # se == 0: the same non-zero difference in every seed
@@ -111,7 +122,10 @@ SIMPLE = [
     ("avg throughput", "throughput"),
     ("total energy (J)", "energy (J)"),
     ("avg dynamic power", "dynamic power"),
-    ("hotspot", "hotspot (max/mean)"),
+    ("peak tile power", "peak tile power"),
+    ("peak region power", "peak region power"),
+    ("peak hotspot ratio", "peak hotspot ratio"),
+    ("placements", "apps placed live"),
 ]
 
 
@@ -119,6 +133,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
     """static | dynamic | dynamic + JIT + heat, and the three differences."""
     print(f"\n{seeds} seeds, paired by seed.  * = real effect, "
           "ns = within noise, = identical\n")
+    if seeds < 2:
+        print("ONLY ONE SEED: differences are shown, but whether they are real "
+              "cannot be judged.\nRun with 5 seeds before drawing conclusions.\n")
     head = (f"{'':<20}{'STATIC':>12}{'DYNAMIC':>12}{'DYN+HEAT':>12}"
             f"{'dyn vs static':>17}{'heat vs static':>17}{'heat vs dyn':>15}")
     print(head)
@@ -134,9 +151,11 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
     print("makespan = cycle the last flit arrived. If DYN+HEAT's latency gain comes with a")
     print("           much longer makespan, it was bought by spreading the work out, not")
     print("           by better placement. '-' means this Noxim build predates the metric.")
-    print("hotspot  = hottest tile's energy / average tile's energy (lower = "
-          "fewer hot spots;\n           dynamic runs only - static exports no "
-          "per-tile data)")
+    print("hot spots, per epoch (temperature follows recent power), worst epoch reported:")
+    print("  peak tile power    hottest single tile (J/cycle)")
+    print("  peak region power  hottest tile + its lateral and vertical neighbours (J/cycle)")
+    print("  peak hotspot ratio hottest tile / average tile, busy epochs only")
+    print("  lower is better for all three")
     gate = paired(static, heat, "received flits")
     if gate and abs(gate[0]) > 5:
         print("\nWARNING: delivered volume differs from static by more than 5%; "

@@ -63,8 +63,28 @@ rm -rf "$OUT" && mkdir -p "$OUT/static"
 for rep in $(seq 1 "$REPS"); do
     SEED=$(( 1000 + rep ))
     echo "==> [seed $SEED] static"
+    # The static schedule runs through the epoch loop with a generator that
+    # never changes anything, purely so Noxim writes a per-epoch state (with
+    # per-tile energy) for it too; reload is atomic, so the table is untouched.
+    rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static/seed_$SEED"
     ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
-        -traffic table traffic_baseline.txt > "$OUT/static/seed_$SEED.log" 2>&1
+        -traffic table traffic_baseline.txt \
+        -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
+        -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
+    python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    if [ "$rep" -eq 1 ]; then
+        # once: running in epoch chunks must not change the simulation itself
+        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+            -traffic table traffic_baseline.txt > "$OUT/static_plain_check.log" 2>&1
+        A=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static/seed_$SEED.log")
+        B=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static_plain_check.log")
+        if [ "$A" = "$B" ]; then
+            echo "    static in epoch mode == plain static (identical results)"
+        else
+            echo "    WARNING: static in epoch mode differs from plain static:"
+            diff <(echo "$A") <(echo "$B") | head -8
+        fi
+    fi
 
     echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do
         [ -z "$NAME" ] && continue
@@ -88,6 +108,7 @@ for rep in $(seq 1 "$REPS"); do
             "$OUT/$NAME/seed_$SEED/" 2>/dev/null
         LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)
         [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
+        python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
         python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
         echo "    $NAME: $(grep -c 'Reloaded traffic epoch' "$OUT/$NAME/seed_$SEED.log") reloads, " \
              "invariants $(tail -1 "$OUT/$NAME/seed_$SEED.invariants" | grep -o '[0-9]*/[0-9]*')"

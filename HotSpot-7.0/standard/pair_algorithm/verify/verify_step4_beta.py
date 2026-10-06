@@ -151,9 +151,9 @@ def main() -> int:
         return c.done()
     heats = [h for _, placed, _, h, _ in rows]
     monotone = all(b <= a + 1e-9 for a, b in zip(heats, heats[1:]))
-    c.check("B2 mean heat of new placements never rises as beta rises",
+    c.effect("B2 mean heat of new placements never rises as beta rises",
             monotone, " -> ".join(f"{h:.3f}" for h in heats))
-    c.check("B2 largest beta lands on cooler tiles than beta = 0",
+    c.effect("B2 largest beta lands on cooler tiles than beta = 0",
             heats[-1] < heats[0] - 1e-9,
             f"beta=0: {heats[0]:.3f}, beta={betas[-1]:g}: {heats[-1]:.3f}")
 
@@ -171,7 +171,7 @@ def main() -> int:
         c.info("")
         c.info(f"whole run: mean heat at placement  beta=0: {h0:.3f} ({n0} tiles)"
                f"   beta>0: {hb:.3f} ({nb} tiles)")
-        c.check("B5 over a whole run, beta > 0 places onto cooler tiles",
+        c.effect("B5 over a whole run, beta > 0 places onto cooler tiles",
                 n0 > 0 and nb > 0 and hb < h0,
                 "no placements with heat recorded - does the run have pending "
                 "applications after epoch 1 and router data in its states?")
