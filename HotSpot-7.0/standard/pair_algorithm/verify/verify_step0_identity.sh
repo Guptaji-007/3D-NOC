@@ -62,6 +62,14 @@ for g in "${GRAPHS[@]}"; do
     # --- A. static --------------------------------------------------------
     if [ -n "${STATIC_FROM:-}" ]; then
         mkdir -p "$OUT/$name/static_baseline"
+        if [ ! -f "$STATIC_FROM/test_traffic.txt" ] && [ ! -f "$STATIC_FROM/traffic_baseline.txt" ]; then
+            echo "  [FAIL] A static: STATIC_FROM=$STATIC_FROM contains no static table."
+            echo "         Create it once (runs HotSpot, ~20 min on graph3), from pair_algorithm/:"
+            echo "             ./new_program $g > /dev/null"
+            echo "             mkdir -p $STATIC_FROM && cp mapping/test_traffic.txt mapping/task_ledger.json $STATIC_FROM/"
+            echo "         or drop STATIC_FROM to run the full step 0."
+            exit 1
+        fi
         if [ -f "$STATIC_FROM/test_traffic.txt" ]; then
             cp "$STATIC_FROM/test_traffic.txt" "$STATIC_FROM/task_ledger.json" "$OUT/$name/static_baseline/"
         else
