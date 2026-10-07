@@ -12,6 +12,8 @@
 #   step 6  a shorter epoch places more applications live
 #   step 7  neighbourhood-aware heat; the hot-tile gate keeps new apps off hot tiles
 #   step 8  gamma > 0 steers placement away from congested routers
+#   step 9  fill: an app that would wait for a compact region is placed in a
+#           looser one instead, whenever the chip has enough free cores
 #   all on  every term together still conserves volume and completes
 #
 # Quick mode: STATIC_FROM=<dir> reuses an existing static table instead of
@@ -87,9 +89,15 @@ step "STEP 8  congestion term"
 python3 verify/verify_step8_congestion.py --mapper ./new_program --graph "$GRAPH" \
     --ledger "$LEDGER" --run "$H/jit_hot_b0" || fail "step 8"
 
+step "STEP 9  fill instead of defer (vs the same settings without fill)"
+python3 verify/verify_step9_fill.py --mapper ./new_program --graph "$GRAPH" \
+    --baseline-dir "$BASE" --generator "$GEN/generate_epoch_traffic.py" \
+    --epoch "$SHORT" --out "$H/fill" --env MAPPER_JIT=1 --env MAPPER_BETA=1 \
+    --env MAPPER_HEAT_GATE=0.9 --env MAPPER_GAMMA=1 || fail "step 9"
+
 step "ALL TERMS ON  end-to-end"
 harness all_on new_program generate_epoch_traffic.py --epoch "$SHORT" --hotspot 0,7,0,3 \
-    --env MAPPER_JIT=1 --env MAPPER_BETA=1 --env MAPPER_GAMMA=1 \
+    --env MAPPER_JIT=1 --env MAPPER_BETA=1 --env MAPPER_GAMMA=1 --env MAPPER_FILL=1 \
     --env MAPPER_HEAT_LATERAL=0.5 --env MAPPER_HEAT_VERTICAL=0.5 --env MAPPER_HEAT_GATE=0.9
 python3 verify/verify_step1_tracking.py "$H/all_on" || fail "all terms on"
 

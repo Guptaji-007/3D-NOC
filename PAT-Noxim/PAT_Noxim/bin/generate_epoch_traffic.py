@@ -470,7 +470,8 @@ def mapper_events(log_text: str) -> dict[str, list[int]]:
     events = {}
     for key, pattern in (("placed", r"Resume-mapped Application (\d+)"),
                          ("deferred", r"Deferred Application (\d+)"),
-                         ("waiting", r"Waiting Application (\d+)")):
+                         ("waiting", r"Waiting Application (\d+)"),
+                         ("filled", r"Fill-placed Application (\d+)")):
         events[key] = [int(m) for m in re.findall(pattern, log_text)]
     return events
 

@@ -96,7 +96,7 @@ def main() -> int:
     shutil.copy(args.baseline_dir / "task_ledger.json", ledger_path)
 
     env = dict(os.environ)
-    for kv in ["MAPPER_ALPHA", "MAPPER_BETA", "MAPPER_JIT"]:
+    for kv in [k for k in env if k.startswith("MAPPER_")]:
         env.pop(kv, None)
     for kv in args.env:
         key, _, value = kv.partition("=")
@@ -184,12 +184,16 @@ def main() -> int:
                             if static_volume else 0.0,
         "peak_offered_load": max(load_profile) if load_profile else 0.0,
         "active_cycles": sum(1 for x in load_profile if x > 0),
+        # ideal-network makespan: the cycle after the last one with any load
+        "finish_cycle": max((c + 1 for c, x in enumerate(load_profile) if x > 0),
+                            default=0),
         "armed": done_state.get("armed", {}),
         "runtime": done_state.get("runtime", {}),
         "done": done_state.get("done", []),
         "placed_per_epoch": {a["epoch"]: len(a.get("placed", [])) for a in arming},
         "deferred_per_epoch": {a["epoch"]: len(a.get("deferred", [])) for a in arming},
         "waiting_per_epoch": {a["epoch"]: len(a.get("waiting", [])) for a in arming},
+        "filled_per_epoch": {a["epoch"]: len(a.get("filled", [])) for a in arming},
         "epoch_log": epochs,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2))

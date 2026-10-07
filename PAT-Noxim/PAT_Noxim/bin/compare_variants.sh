@@ -34,7 +34,8 @@ for d in "$BASE"/systemc-3.0.1/lib-*; do
     [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"
 done
 cd "$BIN" || exit 1
-unset MAPPER_ALPHA MAPPER_BETA MAPPER_JIT
+# only the variant lines may set objective options
+for v in $(compgen -e | grep '^MAPPER_'); do unset "$v"; done
 
 for bin in $(echo "$VARIANTS" | awk 'NF {print $2}' | sort -u); do
     [ -x "$bin" ] || { echo "missing mapper binary $bin - build it first (see header)"; exit 1; }

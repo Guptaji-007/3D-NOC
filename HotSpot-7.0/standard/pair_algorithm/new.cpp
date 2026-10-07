@@ -79,6 +79,14 @@ double place_gamma = 0.0;
 // above this fraction of the hottest tile are not offered for placement - the
 // live counterpart of the static path's TEMP_THRESHOLD block. 0 = off.
 double place_heat_gate = 0.0;
+// Step 9: fill instead of defer (resume mode only). When neither the ox-plow
+// sweep nor the original fallback finds room, the application used to wait an
+// epoch even with enough free cores on the chip - they were just not inside
+// one sqrt(n)-wide strip of one layer pair. With fill on, the sweep is retried
+// with wider strips, then free bricks are taken across layer pairs. Only
+// applications that would otherwise be deferred are affected.
+bool place_fill = false;
+string last_fill_mode; // "", "widened" or "split": how the last search succeeded
 
 struct Application
 {
@@ -877,21 +885,29 @@ int calculate_starting_point(int numPairs, int mark)
     
 //     return target_cores;
 // }
+// Bricks (vertical core pairs on layers z, z+1) that a placement could use.
+int free_bricks(int z)
+{
+    int n = 0;
+    for (int y = 0; y < Gl; y++)
+        for (int x = 0; x < Gw; x++)
+        {
+            Core *c1 = &mesh[x][y][z], *c2 = &mesh[x][y][z + 1];
+            if (c1->isFree && c1->isnotBlocked && c2->isFree && c2->isnotBlocked)
+                n++;
+        }
+    return n;
+}
+
 // THE MULTI-APP STRATEGY: Adaptive 2D Ox-Plow (Zig-Zag)
 // Sweeps a zig-zag pattern across the mesh, naturally skipping blocked cores.
 // When combined with the Peak (Mountain) array from make_pairs, the heaviest 
 // nodes naturally land in the physical center of the swept area (The Star).
-vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
-    vector<pair<Core*, Core*>> best_target_cores;
-    int min_oxplow_steps = 1e9; // Footprint of the chosen candidate
-    double min_cost = 1e18;     // Objective of the chosen candidate
-
-    if (numPairs == 0) return best_target_cores;
-
-    // Determine the optimal width for our sweep to keep the shape box-like
-    int w = ceil(sqrt(numPairs));
-    if (w > Gw) w = Gw; // Clamp to chip width
-
+//
+// One sweep of width w from every start tile of every layer pair; the
+// lowest-cost complete candidate is kept in best_target_cores.
+static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_target_cores,
+                          double &min_cost, int &min_oxplow_steps) {
     // Search across valid Z layers (0 and 2 for Gh=4)
     for (int z = 0; z < Gh - 1; z += 2) {
         
@@ -962,6 +978,66 @@ vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
             }
         }
     }
+}
+
+// Fill, last stage: no layer pair has numPairs free bricks in it, but the chip
+// as a whole does. Every free brick is tried as a seed; the candidate is the
+// seed plus its numPairs-1 nearest free bricks (3D Manhattan distance, any
+// layer pair), scored like the sweep with the distance sum as footprint.
+static vector<pair<Core*, Core*>> split_search(int numPairs) {
+    vector<pair<Core*, Core*>> free_list, best;
+    for (int z = 0; z < Gh - 1; z += 2)
+        for (int y = 0; y < Gl; y++)
+            for (int x = 0; x < Gw; x++) {
+                Core *c1 = &mesh[x][y][z], *c2 = &mesh[x][y][z + 1];
+                if (c1->isFree && c1->isnotBlocked && c2->isFree && c2->isnotBlocked)
+                    free_list.push_back({c1, c2});
+            }
+    if ((int)free_list.size() < numPairs) return best;
+
+    double min_cost = 1e18;
+    for (size_t sd = 0; sd < free_list.size(); sd++) {
+        Core *seed = free_list[sd].first;
+        vector<pair<int, int>> by_dist; // (distance, index): ties break by index
+        for (size_t b = 0; b < free_list.size(); b++) {
+            Core *c = free_list[b].first;
+            by_dist.push_back({abs(c->x - seed->x) + abs(c->y - seed->y) + abs(c->z - seed->z), (int)b});
+        }
+        sort(by_dist.begin(), by_dist.end());
+
+        vector<pair<Core*, Core*>> cand;
+        double dist = 0.0, heat = 0.0, load = 0.0;
+        for (int k = 0; k < numPairs; k++) {
+            pair<Core*, Core*> br = free_list[by_dist[k].second];
+            cand.push_back(br);
+            dist += by_dist[k].first;
+            heat += 0.5 * (br.first->heat + br.second->heat);
+            load += 0.5 * (br.first->congestion + br.second->congestion);
+        }
+        // No bounding box across layer pairs: congestion is the candidate's
+        // own mean load, scaled by numPairs as in the sweep.
+        double cost = place_alpha * dist + place_beta * heat + place_gamma * load;
+        if (cost < min_cost) {
+            min_cost = cost;
+            best = cand;
+        }
+    }
+    return best;
+}
+
+vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
+    vector<pair<Core*, Core*>> best_target_cores;
+    int min_oxplow_steps = 1e9; // Footprint of the chosen candidate
+    double min_cost = 1e18;     // Objective of the chosen candidate
+    last_fill_mode = "";
+
+    if (numPairs == 0) return best_target_cores;
+
+    // Determine the optimal width for our sweep to keep the shape box-like
+    int w = ceil(sqrt(numPairs));
+    if (w > Gw) w = Gw; // Clamp to chip width
+
+    oxplow_search(numPairs, w, best_target_cores, min_cost, min_oxplow_steps);
 
     // Return the most compact Ox-Plow shape we found on the chip
     if (!best_target_cores.empty()) {
@@ -977,7 +1053,22 @@ vector<pair<Core*, Core*>> find_compact_mapping(int numPairs, int mark) {
             best_target_cores.push_back(brickVector[i]);
         }
     }
-    
+
+    // Fill: everything above failed, so without it the application waits.
+    // A strip of width Gw from (0,0) covers a whole layer pair, so widening
+    // succeeds whenever one layer pair has numPairs free bricks.
+    if (best_target_cores.empty() && place_fill) {
+        for (int ww = w + 1; ww <= Gw && best_target_cores.empty(); ww++)
+            oxplow_search(numPairs, ww, best_target_cores, min_cost, min_oxplow_steps);
+        if (!best_target_cores.empty())
+            last_fill_mode = "widened";
+        else {
+            best_target_cores = split_search(numPairs);
+            if (!best_target_cores.empty())
+                last_fill_mode = "split";
+        }
+    }
+
     return best_target_cores;
 }
 
@@ -1535,11 +1626,20 @@ void pair_algorithm_resume(double &algo_time)
         {
             mapped[i] = true;
             resume_placed_epoch[apps[i].id] = resume_epoch_index;
+            if (!last_fill_mode.empty())
+                cout << "Fill-placed Application " << apps[i].id
+                     << " (" << last_fill_mode << ")" << endl;
             cout << "Resume-mapped Application " << apps[i].id << endl;
         }
         else
         {
-            cout << "Deferred Application " << apps[i].id << " (no free region)" << endl;
+            // Free placeable bricks per layer pair: tells "chip full" apart
+            // from "enough cores, but none in one sweepable strip".
+            cout << "Deferred Application " << apps[i].id << " (no free region; need "
+                 << pairs.size() << " pairs, free";
+            for (int z = 0; z < Gh - 1; z += 2)
+                cout << " z" << z << "=" << free_bricks(z);
+            cout << ")" << endl;
         }
     }
 }
@@ -1749,6 +1849,8 @@ int main(int argc, char *argv[])
         place_gamma = atof(e);
     if (const char *e = getenv("MAPPER_HEAT_GATE"))
         place_heat_gate = atof(e);
+    if (const char *e = getenv("MAPPER_FILL"))
+        place_fill = atoi(e) != 0;
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
@@ -1765,6 +1867,8 @@ int main(int argc, char *argv[])
             place_gamma = atof(argv[++a]);
         else if (!strcmp(argv[a], "--heat-gate") && a + 1 < argc)
             place_heat_gate = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--fill"))
+            place_fill = true;
         else
         if (!strcmp(argv[a], "--resume") && a + 1 < argc)
         {
@@ -1789,12 +1893,15 @@ int main(int argc, char *argv[])
             return 1;
     }
 
+    // Fill changes only deferrals, which exist only between epochs; the
+    // static path keeps evicting and retrying as before.
+    place_fill = place_fill && resume_mode;
     bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
-                              && place_gamma == 0.0 && place_heat_gate == 0.0);
+                              && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
-             << " jit=" << place_jit << endl;
+             << " jit=" << place_jit << " fill=" << place_fill << endl;
 
     graphsUpdating(argc, argv);
     compute_pir_scale();
@@ -1864,7 +1971,8 @@ int main(int argc, char *argv[])
                    << ", \"beta\": " << place_beta
                    << ", \"gamma\": " << place_gamma
                    << ", \"heat_gate\": " << place_heat_gate
-                   << ", \"jit\": " << (place_jit ? 1 : 0) << "},\n";
+                   << ", \"jit\": " << (place_jit ? 1 : 0)
+                   << ", \"fill\": " << (place_fill ? 1 : 0) << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 
