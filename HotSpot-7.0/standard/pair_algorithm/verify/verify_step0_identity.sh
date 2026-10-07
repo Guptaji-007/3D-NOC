@@ -15,9 +15,10 @@
 #
 # STATIC_FROM=<dir> skips the two static runs (A) - each runs HotSpot once per
 # scheduling round, ~20 min apiece on graph3 - and takes the static table and
-# ledger from <dir> instead (test_traffic.txt + task_ledger.json, or
-# traffic_baseline.txt + task_ledger_baseline.json as compare_runs.sh and
-# compare_variants.sh leave them in PAT_Noxim/bin). B and C still run; they
+# ledger from <dir> instead: traffic_baseline.txt + task_ledger_baseline.json
+# (as compare_runs.sh and compare_variants.sh leave them in PAT_Noxim/bin), or
+# test_traffic.txt + task_ledger.json - whichever belongs to the graph being
+# checked, so a stale table from another workload is skipped. B and C still run; they
 # use resume mode, which has no HotSpot pass and takes seconds.
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -62,41 +63,46 @@ for g in "${GRAPHS[@]}"; do
     # --- A. static --------------------------------------------------------
     if [ -n "${STATIC_FROM:-}" ]; then
         mkdir -p "$OUT/$name/static_baseline"
-        if [ ! -f "$STATIC_FROM/test_traffic.txt" ] && [ ! -f "$STATIC_FROM/traffic_baseline.txt" ]; then
-            echo "  [FAIL] A static: STATIC_FROM=$STATIC_FROM contains no static table."
-            echo "         Create it once (runs HotSpot, ~20 min on graph3), from pair_algorithm/:"
-            echo "             ./new_program $g > /dev/null"
-            echo "             mkdir -p $STATIC_FROM && cp mapping/test_traffic.txt mapping/task_ledger.json $STATIC_FROM/"
-            echo "         or drop STATIC_FROM to run the full step 0."
-            exit 1
-        fi
-        if [ -f "$STATIC_FROM/test_traffic.txt" ]; then
-            cp "$STATIC_FROM/test_traffic.txt" "$STATIC_FROM/task_ledger.json" "$OUT/$name/static_baseline/"
-        else
-            cp "$STATIC_FROM/traffic_baseline.txt" "$OUT/$name/static_baseline/test_traffic.txt"
-            cp "$STATIC_FROM/task_ledger_baseline.json" "$OUT/$name/static_baseline/task_ledger.json"
-        fi
-        # The reused table must belong to THIS graph: every row a 6-field
-        # traffic row, and the ledger holding exactly the graph's applications.
-        if ! python3 - "$g" "$OUT/$name/static_baseline" <<'PY'
+        # Candidates, in order: compare_variants.sh / compare_runs.sh rewrite
+        # traffic_baseline.txt on every run, so it is the most likely to be
+        # current; a stray test_traffic.txt may belong to another workload.
+        # The first pair that belongs to THIS graph (every row a 6-field
+        # traffic row, the ledger holding exactly the graph's applications) wins.
+        found=""
+        for pair in "traffic_baseline.txt task_ledger_baseline.json" "test_traffic.txt task_ledger.json"; do
+            set -- $pair
+            [ -f "$STATIC_FROM/$1" ] && [ -f "$STATIC_FROM/$2" ] || continue
+            cp "$STATIC_FROM/$1" "$OUT/$name/static_baseline/test_traffic.txt"
+            cp "$STATIC_FROM/$2" "$OUT/$name/static_baseline/task_ledger.json"
+            if python3 - "$g" "$OUT/$name/static_baseline" "$1" <<'PY'
 import json, re, sys
-graph, d = sys.argv[1], sys.argv[2]
+graph, d, src = sys.argv[1], sys.argv[2], sys.argv[3]
 apps_in_graph = len(set(re.findall(r'<node title="t(\d+)_', open(graph).read())))
 bad = [l for l in open(f"{d}/test_traffic.txt")
        if l.strip() and not l.startswith("%") and len(l.split()) < 6]
 ledger = json.load(open(f"{d}/task_ledger.json"))
 n = len(ledger.get("apps", []))
 if bad or n != apps_in_graph:
-    print(f"  reused table does not belong to {graph}: {n} apps in its ledger vs "
-          f"{apps_in_graph} in the graph, {len(bad)} malformed rows")
+    print(f"  skipping {src}: {n} apps in its ledger vs {apps_in_graph} in the "
+          f"graph, {len(bad)} malformed rows (another workload's table)")
     sys.exit(1)
 PY
-        then
-            echo "  [FAIL] A static: STATIC_FROM=$STATIC_FROM holds another workload's table."
-            echo "         Re-run the static mapper for this graph, or drop STATIC_FROM."
+            then
+                found=$1
+                break
+            fi
+        done
+        if [ -z "$found" ]; then
+            rm -f "${OUT:?}/${name:?}/static_baseline/test_traffic.txt" \
+                  "${OUT:?}/${name:?}/static_baseline/task_ledger.json"
+            echo "  [FAIL] A static: STATIC_FROM=$STATIC_FROM holds no static table for $name."
+            echo "         Create it once (runs HotSpot, ~20 min on graph3), from pair_algorithm/:"
+            echo "             ./new_program $g > /dev/null"
+            echo "             mkdir -p $STATIC_FROM && cp mapping/test_traffic.txt mapping/task_ledger.json $STATIC_FROM/"
+            echo "         or drop STATIC_FROM to run the full step 0."
             exit 1
         fi
-        echo "  [SKIP] A static: reusing $(wc -l < "$OUT/$name/static_baseline/test_traffic.txt") rows from $STATIC_FROM (quick mode, verified to belong to $name)"
+        echo "  [SKIP] A static: reusing $(wc -l < "$OUT/$name/static_baseline/test_traffic.txt") rows of $STATIC_FROM/$found (quick mode, verified to belong to $name)"
     else
         run baseline_program "$OUT/$name/static_baseline" "$g"; rb=$?
         run new_program      "$OUT/$name/static_new"      "$g"; rn=$?
