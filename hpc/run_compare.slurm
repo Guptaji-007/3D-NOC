@@ -19,9 +19,9 @@ cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_compare.slurm"; exit 1; }
 
 # only needed if hpc/build.sh had to vendor tinyxml2
-export CPATH="$HOME/.local/include:${CPATH:-}"
-export LIBRARY_PATH="$HOME/.local/lib:${LIBRARY_PATH:-}"
-export LD_LIBRARY_PATH="$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+export CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$HOME/.local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 . hpc/python_env.sh
 

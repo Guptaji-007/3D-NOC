@@ -19,6 +19,17 @@ if [ -z "$SRC" ] || [ -z "$OUT" ]; then
     echo "usage: verify/build_mapper.sh <source.cpp> <output-binary>" >&2
     exit 2
 fi
+# An empty entry in CPATH (e.g. from `export CPATH=dir:$CPATH` with CPATH
+# unset) means "the current directory" to gcc, so the old mapper binary
+# ./new would be read as the C++ header <new>. Drop empty and "." entries.
+clean_path() { printf '%s' "$1" | tr ':' '\n' | grep -v -e '^$' -e '^\.$' | paste -sd: -; }
+for v in CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH; do
+    if [ -n "${!v+set}" ]; then
+        cleaned=$(clean_path "${!v}")
+        if [ -n "$cleaned" ]; then export "$v=$cleaned"; else unset "$v"; fi
+    fi
+done
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 g++ -c -g "$SRC" -o "$TMP/mapper.o" -I .. ${MAPPER_CXXFLAGS:-}

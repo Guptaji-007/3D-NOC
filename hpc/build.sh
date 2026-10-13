@@ -57,8 +57,8 @@ else
     cp libtinyxml2.a "$PREFIX/lib/"
     cd "$ROOT"
 fi
-export CPATH="$PREFIX/include:$CPATH"
-export LIBRARY_PATH="$PREFIX/lib:$LIBRARY_PATH"
+export CPATH="$PREFIX/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$PREFIX/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 echo "[6/6] Precompiling new_program for each mapping algorithm..."
 # surya_run.sh/new.sh recompile new_program on every single call; the compute
@@ -78,6 +78,6 @@ echo "are precompiled, so the sbatch job only executes them, it never compiles."
 if [ -f "$PREFIX/lib/libtinyxml2.a" ]; then
     echo
     echo "tinyxml2 was vendored; these are already exported in hpc/run.slurm:"
-    echo "  export CPATH=\"$PREFIX/include:\$CPATH\""
-    echo "  export LIBRARY_PATH=\"$PREFIX/lib:\$LIBRARY_PATH\""
+    echo "  export CPATH=\"$PREFIX/include\${CPATH:+:\$CPATH}\""
+    echo "  export LIBRARY_PATH=\"$PREFIX/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}\""
 fi
