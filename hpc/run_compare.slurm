@@ -8,16 +8,22 @@
 #SBATCH --mem=8G
 #SBATCH --time=02:00:00
 #SBATCH --partition=normal
+#
+# Static vs dynamic (compare_runs.sh). Submit from the 3D_NoC directory:
+#     sbatch hpc/run_compare.slurm [sim] [epoch] [graph.xml] [reps]
 
 set -e
-cd "$SLURM_SUBMIT_DIR"
+# sbatch: the directory sbatch was run from; plain `bash`: this script's parent
+cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+[ -d PAT-Noxim ] || [ ! -d ../PAT-Noxim ] || cd ..
+[ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_compare.slurm"; exit 1; }
 
 # only needed if hpc/build.sh had to vendor tinyxml2
-export CPATH="$HOME/.local/include:$CPATH"
-export LIBRARY_PATH="$HOME/.local/lib:$LIBRARY_PATH"
-export LD_LIBRARY_PATH="$HOME/.local/lib:$LD_LIBRARY_PATH"
+export CPATH="$HOME/.local/include:${CPATH:-}"
+export LIBRARY_PATH="$HOME/.local/lib:${LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
 
-command -v python3 >/dev/null 2>&1 || module load anaconda3/2022.10
+. hpc/python_env.sh
 
 # ./compare_runs.sh [sim_cycles] [epoch_cycles] [graph.xml] [reps]
 # defaults: sim=auto epoch=auto graph=applications/graph.xml reps=5
