@@ -43,11 +43,8 @@ if echo 'int main(){return 0;}' | g++ -x c++ - -ltinyxml2 -o /tmp/tx2check 2>/de
     echo "system tinyxml2 already linkable, nothing to do"
     rm -f /tmp/tx2check
 else
-    echo "tinyxml2 not found system-wide, vendoring a static build into $PREFIX"
-    mkdir -p "$ROOT/third_party" "$PREFIX/include" "$PREFIX/lib"
-    if [ ! -d "$ROOT/third_party/tinyxml2" ]; then
-        git clone --depth 1 https://github.com/leethomason/tinyxml2.git "$ROOT/third_party/tinyxml2"
-    fi
+    echo "tinyxml2 not found system-wide, building the vendored copy in third_party/tinyxml2"
+    mkdir -p "$PREFIX/include" "$PREFIX/lib"
     cd "$ROOT/third_party/tinyxml2"
     g++ -O3 -std=c++17 -c tinyxml2.cpp -o tinyxml2.o
     ar rcs libtinyxml2.a tinyxml2.o
