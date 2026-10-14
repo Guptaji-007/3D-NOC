@@ -6,8 +6,10 @@ vs a reference version, paired by seed.
 
 For each metric and variant: the mean across seeds, the mean paired
 difference against the static run of the same seed, and against the
-reference variant of the same seed. '*' marks a difference larger than two
-standard errors (survives replication); 'ns' does not.
+reference variant of the same seed. '*' marks a difference that passes a
+paired two-sided t-test at the 5 % level (|mean| > t(0.975, n-1) x standard
+error; t = 2.776 for 5 seeds, 2.262 for 10); 'ns' does not. --test 2se uses
+the older, looser rule |mean| > 2 x standard error.
 
 Beyond Noxim's own report it adds, per dynamic variant:
   wall s        simulation wall-clock, i.e. the cost of re-mapping every epoch
@@ -85,6 +87,21 @@ def load(root: Path) -> dict[str, dict[str, dict]]:
     return data
 
 
+# two-sided 95 % critical values of Student's t, by degrees of freedom
+T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+        14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+        20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+        26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042}
+TEST = "t"   # set from --test
+
+
+def critical(n: int) -> float:
+    if TEST == "2se":
+        return 2.0
+    return T975.get(n - 1, 2.0)
+
+
 def paired(a: dict, b: dict, key: str):
     diffs, base = [], []
     for seed in sorted(set(a) & set(b)):
@@ -103,7 +120,7 @@ def paired(a: dict, b: dict, key: str):
         sig = "1seed"  # one sample: no spread, so significance is undefined
     elif mean == 0:
         sig = "="
-    elif n > 1 and (se == 0 or abs(mean) > 2 * se):
+    elif n > 1 and (se == 0 or abs(mean) > critical(n) * se):
         sig = "*"      # se == 0: the same non-zero difference in every seed
     else:
         sig = "ns"
@@ -132,8 +149,8 @@ SIMPLE = [
 
 def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
     """static | dynamic | dynamic + JIT + heat, and the three differences."""
-    print(f"\n{seeds} seeds, paired by seed.  * = real effect, "
-          "ns = within noise, = identical\n")
+    print(f"\n{seeds} seeds, paired by seed.  * = real effect "
+          f"({_rule(seeds)}), ns = within noise, = identical\n")
     if seeds < 2:
         print("ONLY ONE SEED: differences are shown, but whether they are real "
               "cannot be judged.\nRun with 5 seeds before drawing conclusions.\n")
@@ -171,7 +188,12 @@ def main() -> int:
     ap.add_argument("--only",
                     help="comma-separated variants to show; with exactly two "
                          "(dynamic, dynamic+heat) the simple 3-column view is used")
+    ap.add_argument("--test", choices=("t", "2se"), default="t",
+                    help="significance rule: paired t-test at 5 %% (default) "
+                         "or the older |mean| > 2 standard errors")
     args = ap.parse_args()
+    global TEST
+    TEST = args.test
 
     data = load(args.root)
     static = data.pop("static", {})
@@ -209,7 +231,7 @@ def main() -> int:
     for key in ("placements", "deferrals", "fills", "waits"):
         print(f"{key:<14}" + "".join(f"{_mean(data[n], key):>{width * 2}}" for n in names))
 
-    print("\n  * = paired difference > 2 standard errors (real effect)"
+    print(f"\n  * = real effect: {_rule(seeds)}"
           "\n ns = not separable from seed-to-seed noise"
           "\n  = = identical in every seed")
     gate = [n for n in names
@@ -218,6 +240,13 @@ def main() -> int:
         print(f"\nWARNING: delivered volume differs from static by more than 5% for "
               f"{gate}; their latency/energy rows are not a fair comparison.")
     return 0
+
+
+def _rule(seeds: int) -> str:
+    if TEST == "2se":
+        return "paired difference > 2 standard errors"
+    return (f"paired t-test, 5 % level (|mean diff| > {critical(seeds):.3f} "
+            f"standard errors, {seeds} seeds)")
 
 
 def _mean(runs: dict, key: str) -> str:

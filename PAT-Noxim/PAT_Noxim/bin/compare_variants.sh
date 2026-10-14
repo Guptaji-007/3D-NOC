@@ -50,10 +50,24 @@ for bin in $(echo "$VARIANTS" | awk 'NF {print $2}' | sort -u); do
 done
 
 echo "workload : $GRAPH"
-echo "==> baseline mapping (static table shared by every run)"
-( cd "$MAPDIR" && ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
-cp "$MAPDIR/mapping/test_traffic.txt" traffic_baseline.txt
-cp "$MAPDIR/mapping/task_ledger.json" task_ledger_baseline.json
+# REUSE_BASELINE=1 keeps the static table from the previous comparison (the
+# static mapper runs HotSpot every round, ~20 min on graph3) - only if its
+# ledger holds exactly this graph's applications.
+baseline_matches() {
+    [ -f traffic_baseline.txt ] && [ -f task_ledger_baseline.json ] && python3 - "$GRAPH" <<'PY'
+import json, re, sys
+apps = len(set(re.findall(r'<node title="t(\d+)_', open(sys.argv[1]).read())))
+sys.exit(0 if len(json.load(open("task_ledger_baseline.json"))["apps"]) == apps else 1)
+PY
+}
+if [ "${REUSE_BASELINE:-0}" = 1 ] && baseline_matches; then
+    echo "==> baseline mapping: reusing traffic_baseline.txt (REUSE_BASELINE=1)"
+else
+    echo "==> baseline mapping (static table shared by every run)"
+    ( cd "$MAPDIR" && ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
+    cp "$MAPDIR/mapping/test_traffic.txt" traffic_baseline.txt
+    cp "$MAPDIR/mapping/task_ledger.json" task_ledger_baseline.json
+fi
 
 HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
 if [ "$SIM" = "auto" ]; then
@@ -66,7 +80,9 @@ fi
 python3 check_horizon.py traffic_baseline.txt task_ledger_baseline.json "$SIM" | tail -3
 echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
 
-OUT=variants
+# OUT_DIR keeps runs with different settings apart (default: variants/,
+# which is replaced on every run)
+OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
 
 for rep in $(seq 1 "$REPS"); do

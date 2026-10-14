@@ -1,0 +1,72 @@
+#!/bin/bash
+#SBATCH --job-name=noc_final
+#SBATCH --output=hpc/final_%j.out
+#SBATCH --error=hpc/final_%j.err
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=8G
+#SBATCH --time=06:00:00
+#SBATCH --partition=normal
+#
+# The main result: static vs dynamic vs heat / gate / congest (no spread, no
+# fill), 10 seeds, at 50- AND 100-cycle epochs, one after the other in a single
+# job (compare_variants.sh reuses working files in PAT_Noxim/bin, so two
+# comparisons must never run at the same time).
+#
+# Build the two mappers once, on the login node, first:
+#     cd HotSpot-7.0/standard/pair_algorithm
+#     verify/build_mapper.sh new_baseline.cpp baseline_program
+#     verify/build_mapper.sh new.cpp new_program
+# then, from the 3D_NoC directory:
+#     sbatch hpc/run_final.slurm                       # graph3, 10 seeds, epochs 50 and 100
+#     sbatch hpc/run_final.slurm <graph.xml> <seeds> <sim> "<epochs>"
+#
+# Results: PAT-Noxim/PAT_Noxim/bin/results_final/<graph>_e<epoch>/ (raw runs)
+#          and results_final/<graph>_e<epoch>.txt (the table).
+
+set -e
+cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+[ -d PAT-Noxim ] || [ ! -d ../PAT-Noxim ] || cd ..
+[ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_final.slurm"; exit 1; }
+ROOT=$PWD
+
+export CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$HOME/.local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+. hpc/python_env.sh
+
+GRAPH=${1:-HotSpot-7.0/standard/applications/graph3.xml}
+SEEDS=${2:-10}
+SIM=${3:-1200}
+EPOCHS=${4:-50 100}
+case "$GRAPH" in /*) ;; *) GRAPH=$ROOT/$GRAPH ;; esac
+NAME=$(basename "$GRAPH" .xml)
+
+BIN=$ROOT/PAT-Noxim/PAT_Noxim/bin
+MAPDIR=$ROOT/HotSpot-7.0/standard/pair_algorithm
+for m in baseline_program new_program; do
+    [ -x "$MAPDIR/$m" ] || { echo "missing $MAPDIR/$m - build it on the login node (see header)"; exit 1; }
+done
+
+mkdir -p "$BIN/results_final"
+first=1
+for EPOCH in $EPOCHS; do
+    TAG=${NAME}_e${EPOCH}
+    echo
+    echo "################ $NAME, epoch $EPOCH, $SEEDS seeds   ($(date '+%F %T'))"
+    # the first comparison makes the static table; later ones reuse it
+    REUSE=$([ $first = 1 ] && echo 0 || echo 1)
+    OUT_DIR=results_final/$TAG REUSE_BASELINE=$REUSE \
+        VARIANTS_FILE=$BIN/variants_final.txt \
+        "$BIN/compare_variants.sh" "$SIM" "$EPOCH" "$GRAPH" "$SEEDS" \
+        | tee "$BIN/results_final/$TAG.log"
+    # the table alone, for the report
+    ( cd "$BIN" && python3 compare_variants.py "results_final/$TAG" ) > "$BIN/results_final/$TAG.txt"
+    first=0
+done
+
+echo
+echo "done ($(date '+%F %T')). Tables:"
+ls -1 "$BIN"/results_final/*.txt
