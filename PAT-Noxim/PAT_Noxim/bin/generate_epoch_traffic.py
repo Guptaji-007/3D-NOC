@@ -279,50 +279,54 @@ def check_invariants(rows: list[tuple], ledger: dict, status: dict[int, str],
     return errors
 
 
-def load_epoch_state(path: Path) -> tuple[set[int], dict[int, int],
-                                          dict[int, int]]:
-    """Durable cross-epoch state: which apps finished, and how long each has
-    been armed for injection.
+def load_epoch_state(path: Path) -> dict:
+    """Durable cross-epoch state, kept in completed_apps.json.
 
-    Both have to be durable rather than re-derived from the ledger, because
-    the mapper rewrites the ledger each epoch and drops finished applications
-    from it. An app that is 'done' would otherwise become invisible to
-    classify_apps() on the next boundary, fall back to 'pending', and be
-    re-mapped and re-run.
+    done     applications that finished; sticky, never scheduled again.
+    armed    cycles each application has been armed for injection so far;
+             bounded by its runtime, which is what bounds total traffic.
+    origin   each application's start cycle in the mapper's ORIGINAL
+             schedule, so the stagger survives the ledger being rewritten.
+    runtime  every application's runtime, recorded once from the baseline
+             ledger.
 
-    `origin` is each application's start cycle in the mapper's ORIGINAL
-    schedule. The mapper deliberately staggers applications over time, and
-    the ledger is rewritten every epoch, so the original start has to be
-    preserved here or the stagger is lost and every pending application fires
-    at the same epoch boundary.
-
-    `armed` is what bounds total injection. Each application injects for at
-    most its own runtime worth of cycles across the whole run, exactly as the
-    static traffic table does, so the dynamic run cannot deliver more traffic
-    than the workload actually contains.
+    All of this has to be durable rather than re-derived from the current
+    ledger, because the mapper rewrites the ledger every epoch and leaves out
+    both finished applications and ones it could not (or chose not to) place
+    this epoch. Without the runtime registry an unplaced application simply
+    vanishes: it gets no status, no budget and no S line, and when the mapper
+    later places it anyway it does so with a default window that nothing
+    charges against its budget.
     """
+    empty = {"done": set(), "armed": {}, "origin": {}, "runtime": {},
+             "heat": {}, "congestion": {}}
     if not path.is_file():
-        return set(), {}, {}
+        return empty
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        done = {int(x) for x in data.get("done", [])}
-        armed = {int(k): int(v) for k, v in data.get("armed", {}).items()}
-        origin = {int(k): int(v) for k, v in data.get("origin", {}).items()}
-        return done, armed, origin
+        return {
+            "done": {int(x) for x in data.get("done", [])},
+            "armed": {int(k): int(v) for k, v in data.get("armed", {}).items()},
+            "origin": {int(k): int(v) for k, v in data.get("origin", {}).items()},
+            "runtime": {int(k): int(v) for k, v in data.get("runtime", {}).items()},
+            "heat": {int(k): float(v) for k, v in data.get("heat", {}).items()},
+            "congestion": {int(k): float(v)
+                           for k, v in data.get("congestion", {}).items()},
+        }
     except (ValueError, AttributeError) as error:
         raise ValueError(f"{path}: unreadable epoch-state file") from error
 
 
-def save_epoch_state(path: Path, done: set[int], armed: dict[int, int],
-                     origin: dict[int, int]) -> None:
+def save_epoch_state(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump({"done": sorted(done),
-                       "armed": {str(k): v for k, v in sorted(armed.items())},
-                       "origin": {str(k): v for k, v in sorted(origin.items())}},
+            json.dump({"done": sorted(state["done"]),
+                       **{key: {str(k): v for k, v in sorted(state[key].items())}
+                          for key in ("armed", "origin", "runtime", "heat",
+                                      "congestion")}},
                       handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -333,6 +337,143 @@ def save_epoch_state(path: Path, done: set[int], armed: dict[int, int],
         except FileNotFoundError:
             pass
         raise
+
+
+def charge(state: dict, apps_live: set[int], remaining: dict[int, int],
+           start: int, end: int) -> dict[int, int]:
+    """Charge this epoch's arming against each application's budget.
+
+    Only applications that actually have rows in the table that will be live
+    during [start, end) are charged, and only for the part of their window
+    that falls inside it - a row whose window lies in the future has not
+    injected anything yet, and an application the mapper deferred has no row
+    at all.
+    """
+    charged = {}
+    for app_id, budget in remaining.items():
+        if app_id not in apps_live:
+            continue
+        w_on = max(start, state["origin"].get(app_id, start))
+        elapsed = max(0, min(w_on + budget, end) - max(w_on, start))
+        state["armed"][app_id] = state["armed"].get(app_id, 0) + elapsed
+        charged[app_id] = elapsed
+    return charged
+
+
+def measured_heat(history: list[dict], previous: dict[int, float],
+                  smoothing: float) -> dict[int, float]:
+    """Per-tile activity for the heat-aware placement objective.
+
+    Noxim reports each tile's CUMULATIVE dynamic energy (router + core). The
+    activity of the epoch that just ended is the difference between the last
+    two snapshots. It is then smoothed with an exponential moving average,
+
+        heat = smoothing * this_epoch + (1 - smoothing) * heat_before
+
+    so one noisy epoch cannot swing placements (the anti-thrashing measure),
+    and finally normalised to [0,1] against the hottest tile, which is the
+    scale the mapper's objective expects. Returns {} when the state files
+    carry no router section (an older Noxim binary).
+    """
+    snapshots = [h["routers"] for h in history if h.get("routers")]
+    if not snapshots:
+        return {}
+
+    def energy(snapshot):
+        return {int(r["node"]): float(r["router_dyn"]) + float(r["core_dyn"])
+                for r in snapshot}
+
+    now = energy(snapshots[-1])
+    before = energy(snapshots[-2]) if len(snapshots) > 1 else {}
+    ema = {}
+    for node, value in now.items():
+        delta = max(0.0, value - before.get(node, 0.0))
+        ema[node] = (smoothing * delta
+                     + (1.0 - smoothing) * previous.get(node, delta))
+    return ema
+
+
+def spread_heat(heat: dict[int, float], mesh: dict, lateral: float,
+                vertical: float) -> dict[int, float]:
+    """Neighbourhood-aware heat (step 7).
+
+    A tile's temperature depends on its neighbours too: heat flows sideways
+    within a layer and, in a 3D stack, up and down through the layers. Each
+    tile's effective heat is therefore its own measured activity plus a share
+    of its neighbours':
+
+        eff(n) = h(n) + lateral  * (sum of h over in-layer neighbours) / 4
+                      + vertical * (sum of h over the tiles above and below) / 2
+
+    The divisors are fixed rather than the number of neighbours that exist: a
+    tile on the chip's edge or on the top/bottom layer genuinely has fewer
+    neighbours heating it, and averaging over only the existing ones would
+    count a single neighbour at double strength there.
+
+    With both weights 0 this returns the input unchanged, so step 3's heat is
+    reproduced exactly.
+    """
+    if lateral == 0 and vertical == 0:
+        return dict(heat)
+    gw, gl, gh = mesh["gw"], mesh["gl"], mesh["gh"]
+    out = {}
+    for n, h in heat.items():
+        x, y, z = n % gw, (n // gw) % gl, n // (gw * gl)
+        lat = [heat.get(a + b * gw + z * gw * gl, 0.0)
+               for a, b in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
+               if 0 <= a < gw and 0 <= b < gl]
+        ver = [heat.get(x + y * gw + c * gw * gl, 0.0)
+               for c in (z + 1, z - 1) if 0 <= c < gh]
+        out[n] = h + lateral * sum(lat) / 4.0 + vertical * sum(ver) / 2.0
+    return out
+
+
+def measured_congestion(history: list[dict], previous: dict[int, float],
+                        smoothing: float) -> dict[int, float]:
+    """Per-router traffic load for the congestion term (step 8).
+
+    Router dynamic energy comes from moving flits (buffer writes/reads,
+    crossbar, links), so its per-epoch increase measures how much traffic
+    passed through each router. Smoothed the same way as heat. Kept separate
+    from heat because it is used differently: heat is judged on the tiles an
+    application would occupy, congestion on the routers its traffic would
+    cross.
+    """
+    snapshots = [h["routers"] for h in history if h.get("routers")]
+    if not snapshots:
+        return {}
+    now = {int(r["node"]): float(r["router_dyn"]) for r in snapshots[-1]}
+    before = ({int(r["node"]): float(r["router_dyn"]) for r in snapshots[-2]}
+              if len(snapshots) > 1 else {})
+    return {n: smoothing * max(0.0, v - before.get(n, 0.0))
+               + (1.0 - smoothing) * previous.get(n, max(0.0, v - before.get(n, 0.0)))
+            for n, v in now.items()}
+
+
+def normalise(values: dict[int, float]) -> dict[int, float]:
+    top = max(values.values(), default=0.0)
+    return {k: (v / top if top > 0 else 0.0) for k, v in values.items()}
+
+
+def append_arming_log(path: Path, record: dict) -> None:
+    """One JSON line per epoch: what was charged, placed, deferred."""
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def mapper_events(log_text: str) -> dict[str, list[int]]:
+    """Placement decisions the mapper printed, for the arming log.
+
+    Searched anywhere in the line: the mapper prints a "1r "/"0r " progress
+    marker without a newline, so these messages do not start their line.
+    """
+    events = {}
+    for key, pattern in (("placed", r"Resume-mapped Application (\d+)"),
+                         ("deferred", r"Deferred Application (\d+)"),
+                         ("waiting", r"Waiting Application (\d+)"),
+                         ("filled", r"Fill-placed Application (\d+)")):
+        events[key] = [int(m) for m in re.findall(pattern, log_text)]
+    return events
 
 
 def read_traffic_rows(path: Path) -> list[tuple]:
@@ -358,11 +499,15 @@ def read_traffic_rows(path: Path) -> list[tuple]:
 
 def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
                       epoch_index: int, remaining: dict[int, int],
-                      origin: dict[int, int]) -> None:
+                      origin: dict[int, int],
+                      heat: dict[int, float] | None = None,
+                      congestion: dict[int, float] | None = None) -> None:
     """Line-oriented handoff to the mapper's --resume mode.
 
         S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
         P <app_id> <task_index> <flat_node_id>
+        H <flat_node_id> <heat in [0,1]>
+        C <flat_node_id> <router load in [0,1]>
 
     Placements are emitted only for running applications: those are pinned
     exactly where they are so in-flight transfers are never disturbed. Done
@@ -391,10 +536,18 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
                 continue
             for entry in nodes_of.get(app_id, []):
                 handle.write(f"P {app_id} {entry['task']} {entry['node']}\n")
+        # Measured, smoothed, normalised tile activity. The mapper only uses
+        # it when its heat weight (beta) is non-zero.
+        for node, value in sorted((heat or {}).items()):
+            handle.write(f"H {node} {value:.6f}\n")
+        # Measured, smoothed, normalised router load; used only when the
+        # mapper's congestion weight (gamma) is non-zero.
+        for node, value in sorted((congestion or {}).items()):
+            handle.write(f"C {node} {value:.6f}\n")
 
 
 def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
-               epoch_cycles: int, epoch_index: int) -> Path:
+               epoch_cycles: int, epoch_index: int) -> tuple[Path, str]:
     """Re-run the mapper in resume mode; returns its traffic output path.
 
     The mapper writes ./mapping/{test_traffic.txt,task_ledger.json} relative
@@ -415,7 +568,7 @@ def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
     produced = workdir / "mapping" / "test_traffic.txt"
     if not produced.is_file():
         raise RuntimeError(f"mapper produced no {produced}")
-    return produced
+    return produced, result.stdout
 
 
 def write_atomic(path: Path, rows: list[tuple]) -> None:
@@ -474,6 +627,9 @@ def main() -> int:
     parser.add_argument("--done-file", type=Path,
                         help="durable set of completed applications; defaults "
                              "to completed_apps.json beside --state")
+    parser.add_argument("--heat-smoothing", type=float, default=0.5,
+                        help="EMA weight of the latest epoch's tile activity "
+                             "(1 = no smoothing)")
     args = parser.parse_args()
 
     if args.mapper and not args.graph:
@@ -506,8 +662,11 @@ def main() -> int:
     # injects exactly as much traffic as the static table does.
     done_file = args.done_file or (args.state.parent / "completed_apps.json")
     first_generation = not done_file.is_file()
-    known_done, armed, origin = load_epoch_state(done_file)
-    runtime_of = {int(a["id"]): int(a["runtime"]) for a in ledger["apps"]}
+    durable = load_epoch_state(done_file)
+    known_done, armed, origin = durable["done"], durable["armed"], durable["origin"]
+    for app in ledger["apps"]:
+        durable["runtime"].setdefault(int(app["id"]), int(app["runtime"]))
+    runtime_of = durable["runtime"]
 
     # The mapper's own table is live from cycle 0 until this first epoch
     # boundary, so it has already armed every application inside its baseline
@@ -537,6 +696,29 @@ def main() -> int:
             # ledger is rewritten every epoch, so this is the only surviving
             # record of the stagger.
             origin[app_id] = on_first
+
+    # Just-in-time mode (MAPPER_JIT, shared with the mapper): an application
+    # whose scheduled start has not arrived has NOT started, whatever its flow
+    # counters say. classify_apps() calls an app "running" as soon as any
+    # flow looks delivered or has received something, and for an app that
+    # has not started both happen falsely - zero-volume edges count as
+    # delivered from the outset, and a node pair reused from an earlier
+    # application already carries that application's received traffic. Such
+    # an app would be pinned where the static schedule put it and could never
+    # be placed just in time. Nothing of it is in flight, so releasing it is
+    # safe. Outside JIT mode the old classification is kept, so step 1 stays
+    # identical to the previous algorithm.
+    if os.environ.get("MAPPER_JIT", "0") not in ("", "0"):
+        for app_id, st in list(status.items()):
+            if st == "running" and origin.get(app_id, -1) >= start \
+                    and app_id not in known_done:
+                status[app_id] = "pending"
+
+    # An application the registry knows about but the current ledger does
+    # not was left unplaced by the mapper last epoch. It is still owed its
+    # work, so it stays pending rather than disappearing.
+    for app_id in runtime_of:
+        status.setdefault(app_id, "pending")
 
     for app_id in known_done:
         status[app_id] = "done"
@@ -573,13 +755,6 @@ def main() -> int:
         else:
             remaining[app_id] = budget
 
-    for app_id, budget in remaining.items():
-        w_on = max(start, origin.get(app_id, start))
-        elapsed = max(0, min(w_on + budget, end) - max(w_on, start))
-        armed[app_id] = armed.get(app_id, 0) + elapsed
-
-    save_epoch_state(done_file, known_done, armed, origin)
-
     epoch_index = (args.epoch_index if args.epoch_index is not None
                    else int(history[-1].get("epoch", len(history))))
     tally = {name: sum(1 for s in status.values() if s == name)
@@ -589,7 +764,11 @@ def main() -> int:
     # runtime. That is the workload finishing, not a failure, so it gets its
     # own exit code. The caller keeps simulating - in-flight traffic still has
     # to drain - but stops asking for new tables.
+    arming_log = args.output.parent / "arming_log.jsonl"
+    in_ledger = {int(a["id"]) for a in ledger["apps"]}
+
     if not remaining:
+        save_epoch_state(done_file, durable)
         print("generate_epoch_traffic: workload complete, nothing left to arm",
               file=sys.stderr)
         return 2
@@ -599,31 +778,73 @@ def main() -> int:
         # applications are re-placed into the cores that are genuinely free.
         resume_file = args.output.parent / f"resume_epoch_{epoch_index:03d}.txt"
         resume_file.parent.mkdir(parents=True, exist_ok=True)
+        durable["heat"] = measured_heat(history, durable["heat"],
+                                        args.heat_smoothing)
+        durable["congestion"] = measured_congestion(
+            history, durable["congestion"], args.heat_smoothing)
+        # Neighbourhood spreading (step 7) is applied to what the mapper sees,
+        # not to the stored average, so the smoothing stays a pure time filter.
+        lateral = float(os.environ.get("MAPPER_HEAT_LATERAL", "0") or 0)
+        vertical = float(os.environ.get("MAPPER_HEAT_VERTICAL", "0") or 0)
+        effective = spread_heat(durable["heat"], ledger["mesh"], lateral, vertical)
         write_resume_file(resume_file, ledger, status, epoch_index, remaining,
-                          origin)
+                          origin, normalise(effective),
+                          normalise(durable["congestion"]))
+
+        def keep_previous_table(reason: str) -> int:
+            # Noxim keeps the previous table when generation fails, so the
+            # applications in the CURRENT ledger keep injecting - charge them.
+            charged = charge(durable, in_ledger, remaining, start, end)
+            save_epoch_state(done_file, durable)
+            append_arming_log(arming_log, {
+                "epoch": epoch_index, "start": start, "end": end,
+                "outcome": "kept_previous", "reason": reason[:200],
+                "charged": {str(k): v for k, v in charged.items()}})
+            print(f"generate_epoch_traffic: {reason}", file=sys.stderr)
+            return 1
 
         try:
-            produced = run_mapper(args.mapper, args.graph, resume_file,
-                                  start, args.epoch_cycles, epoch_index)
+            produced, mapper_log = run_mapper(args.mapper, args.graph,
+                                              resume_file, start,
+                                              args.epoch_cycles, epoch_index)
         except RuntimeError as error:
-            print(f"generate_epoch_traffic: {error}", file=sys.stderr)
-            return 1
+            return keep_previous_table(str(error))
+
+        (args.output.parent / f"mapper_epoch_{epoch_index:03d}.log").write_text(
+            mapper_log, encoding="utf-8")
 
         rows = [(s, d, pir, por, on, off, -1)
                 for s, d, pir, por, on, off in read_traffic_rows(produced)]
         errors = check_invariants(rows, ledger, {}, start, end)
         if errors:
-            for error in errors:
-                print(f"generate_epoch_traffic: {error}", file=sys.stderr)
-            return 1
+            return keep_previous_table("; ".join(errors))
 
+        new_ledger = args.mapper.resolve().parent / "mapping" / "task_ledger.json"
+        new_ledger_data = load_ledger(new_ledger)
         write_atomic(args.output, rows)
 
+        # Charge only what the NEW table actually contains: an application the
+        # mapper deferred, or chose to leave for a later epoch, injects nothing.
+        apps_live = {int(a["id"]) for a in new_ledger_data["apps"]}
+        charged = charge(durable, apps_live, remaining, start, end)
+        save_epoch_state(done_file, durable)
+
         # Adopt the mapper's refreshed ledger so the next epoch sees the new
-        # placements (and the new placed_epoch stamps).
-        new_ledger = args.mapper.resolve().parent / "mapping" / "task_ledger.json"
-        if new_ledger.is_file():
-            args.ledger.write_text(new_ledger.read_text(), encoding="utf-8")
+        # placements (and the new placed_epoch stamps), and keep a copy of
+        # every epoch's ledger so the run can be audited afterwards.
+        ledger_text = new_ledger.read_text()
+        args.ledger.write_text(ledger_text, encoding="utf-8")
+        (args.output.parent / f"ledger_epoch_{epoch_index:03d}.json").write_text(
+            ledger_text, encoding="utf-8")
+
+        events = mapper_events(mapper_log)
+        append_arming_log(arming_log, {
+            "epoch": epoch_index, "start": start, "end": end,
+            "outcome": "generated",
+            "status": {str(k): v for k, v in sorted(status.items())},
+            "remaining": {str(k): v for k, v in remaining.items()},
+            "charged": {str(k): v for k, v in charged.items()},
+            "live": sorted(apps_live), **events})
 
         print(f"generated {args.output}: {len(rows)} rows for cycles "
               f"[{start}, {end}) | apps done={tally['done']} "
@@ -634,11 +855,19 @@ def main() -> int:
 
         errors = check_invariants(rows, ledger, status, start, end)
         if errors:
+            charge(durable, in_ledger, remaining, start, end)
+            save_epoch_state(done_file, durable)
             for error in errors:
                 print(f"generate_epoch_traffic: {error}", file=sys.stderr)
             return 1
 
         write_atomic(args.output, rows)
+        charged = charge(durable, {r[6] for r in rows}, remaining, start, end)
+        save_epoch_state(done_file, durable)
+        append_arming_log(arming_log, {
+            "epoch": epoch_index, "start": start, "end": end,
+            "outcome": "generated",
+            "charged": {str(k): v for k, v in charged.items()}})
 
         print(f"generated {args.output}: {len(rows)} rows for cycles "
               f"[{start}, {end}) | apps done={tally['done']} "

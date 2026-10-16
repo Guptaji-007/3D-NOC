@@ -8,6 +8,14 @@
 # epoch loop regenerating and re-mapping. Checks invariants, then prints a
 # grouped metric comparison with a validity verdict.
 set -uo pipefail
+# The analysis scripts and the epoch generator (which Noxim runs between
+# epochs) need Python 3.8+. With an older python3 every generator call fails,
+# Noxim keeps the static table, and the "dynamic" run silently equals static.
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null || {
+    echo "ERROR: Python >= 3.8 required, found $(python3 --version 2>&1) at $(command -v python3)."
+    echo "       On the cluster: module load anaconda3/2022.10 (or use hpc/*.slurm)."
+    exit 1
+}
 
 SIM=${1:-auto}
 EPOCH=${2:-auto}

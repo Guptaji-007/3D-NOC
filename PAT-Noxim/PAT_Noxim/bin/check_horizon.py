@@ -8,6 +8,8 @@ never reaches its later applications. Comparing delivered volume against a
 dynamic run that arms everything immediately then measures how much of the
 schedule fit in the window - not how good either schedule is.
 """
+from __future__ import annotations
+
 import json
 import sys
 from collections import defaultdict

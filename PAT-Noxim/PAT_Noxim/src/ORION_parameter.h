@@ -34,7 +34,11 @@
 #ifndef _SIM_PARAMETER_H
 #define _SIM_PARAMETER_H
 
+// sys/io.h (x86 port I/O) exists only on x86 glibc, and nothing here uses
+// it; guarded so the simulator also builds on aarch64 Linux.
+#if defined(__x86_64__) || defined(__i386__)
 #include <sys/io.h> //for linux
+#endif
 //#include <io.h>
 #include <sys/types.h>
 

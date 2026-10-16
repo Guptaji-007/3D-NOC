@@ -184,7 +184,7 @@ int sc_main(int arg_num, char *arg_vet[])
 			int chunk = min(remaining, NoximGlobalParams::traffic_epoch_cycles);
 			sc_start(chunk * CYCLE_PERIOD, SC_NS);
 
-			if (getCurrentCycleNum() < target_cycle && !workload_complete) {
+			if (getCurrentCycleNum() < target_cycle) {
 				char epoch_filename[512];
 				char state_filename[512];
 				snprintf(epoch_filename, sizeof(epoch_filename), "%s/traffic_epoch_%03d.txt",
@@ -193,6 +193,12 @@ int sc_main(int arg_num, char *arg_vet[])
 					NoximGlobalParams::traffic_epoch_dir, epoch);
 				if (!n->writeRuntimeState(state_filename, epoch, getCurrentCycleNum()))
 					cout << "Could not write runtime state " << state_filename << endl;
+				// Once the workload is complete there is nothing to regenerate,
+				// but the state is still written every epoch: the drain phase is
+				// part of the run, and per-epoch measurements (hot spots, for
+				// one) must cover all of it, not stop at the last regeneration.
+				if (workload_complete)
+					continue;
 				const char *candidate = NoximGlobalParams::traffic_epoch_candidate[0] != '\0'
 					? NoximGlobalParams::traffic_epoch_candidate
 					: NoximGlobalParams::traffic_table_filename;

@@ -220,6 +220,23 @@ double NoximGlobalStats::getDelayHist(const int node_id,double interval, double 
 }
 
 
+// Cycle at which the last flit of the run arrived, anywhere on the chip: the
+// makespan. Comparing it between scheduling policies shows whether a latency
+// gain came from better placement or from spreading the same work over a
+// longer schedule.
+double NoximGlobalStats::getLastFlitCycle()
+{
+    double last = 0.0;
+    for (int z=0; z<NoximGlobalParams::mesh_dim_z; z++)
+    for (int y=0; y<NoximGlobalParams::mesh_dim_y; y++)
+    for (int x=0; x<NoximGlobalParams::mesh_dim_x; x++) {
+        double t = noc->t[x][y][z]->r->stats.getLastReceivedFlitTime();
+        if (t > last)
+            last = t;
+    }
+    return last;
+}
+
 double NoximGlobalStats::getMaxDelay()
 {
     double maxd = -1.0;
@@ -509,6 +526,7 @@ void NoximGlobalStats::showStats(bool detailed)
 	cout << "  Global average delay 		: " << getAverageDelay() << " (cycles)" << endl;
 	cout << "  Max delay 			: " << getMaxDelay() << " (cycles)" << endl;
 	cout << "  Avg waiting time in each buffer: " << getAverageWaitingTime() << " (cycles)" << endl;
+	cout << "  Last flit received at	: " << getLastFlitCycle() << " (cycles)" << endl;
 	/*cout << "% Global average NI delay (cycles): "     <<  getNiAverageDelay     () << endl;
 	cout << "% Global average NW delay (cycles): "       <<  getNwAverageDelay     () << endl;
 	cout << "% Global Total Nw  avg delay (cycles): "    <<  getNwTotalAverageDelay() << endl;

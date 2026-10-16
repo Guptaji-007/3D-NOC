@@ -43,6 +43,7 @@ class NoximGlobalStats {
 	double getDelayHist(const int node_id, double interval, double *DistHist, double *DelayHist);
     // Returns the max delay
     double getMaxDelay();
+    double getLastFlitCycle();   // makespan: cycle the last flit arrived anywhere
 
     // Returns the max delay (cycles) experimented by destination
     // node_id. Returns -1 if node_id is not destination of any
