@@ -85,6 +85,19 @@ echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
 OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
 
+# KEEP_FULL=<k>: for the first k seeds, keep EVERY file of each run (all
+# per-epoch states and tables, resume files, the run's ledger and log) in
+# <run>/full/, laid out like PAT_Noxim/bin so the stage tests and
+# audit_values.py can re-check that run afterwards. Default 0: summaries only.
+keep_full() {   # keep_full <run dir> <initial table> <log>
+    [ "$rep" -le "${KEEP_FULL:-0}" ] || return 0
+    rm -rf "$1/full" && mkdir -p "$1/full"
+    cp -R epoch_traffic "$1/full/"
+    cp "$2" "$1/full/traffic_pair.txt"
+    [ -f task_ledger.json ] && cp task_ledger.json "$1/full/task_ledger.json"
+    cp "$3" "$1/full/epoch_run.log"
+}
+
 for rep in $(seq 1 "$REPS"); do
     SEED=$(( 1000 + rep ))
     echo "==> [seed $SEED] static"
@@ -97,6 +110,8 @@ for rep in $(seq 1 "$REPS"); do
         -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
     python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    rm -f task_ledger.json   # the static run has no ledger of its own
+    keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
     if [ "$rep" -eq 1 ]; then
         # once: running in epoch chunks must not change the simulation itself
         ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
@@ -135,6 +150,7 @@ for rep in $(seq 1 "$REPS"); do
         [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
         python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
+        keep_full "$OUT/$NAME/seed_$SEED" traffic_baseline.txt "$OUT/$NAME/seed_$SEED.log"
         echo "    $NAME: $(grep -c 'Reloaded traffic epoch' "$OUT/$NAME/seed_$SEED.log") reloads, " \
              "invariants $(tail -1 "$OUT/$NAME/seed_$SEED.invariants" | grep -o '[0-9]*/[0-9]*')"
     done

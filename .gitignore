@@ -16,4 +16,4 @@ HotSpot-7.0/standard/pair_algorithm/baseline_program
 
 # macOS mirror for running the mapper locally (verify/setup_mac.sh)
 .mac_run/
-*/__pycache__/*
+*/__pycache__/*PAT-Noxim/PAT_Noxim/bin/results_audit/

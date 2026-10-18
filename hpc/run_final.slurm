@@ -14,7 +14,8 @@
 # job (compare_variants.sh reuses working files in PAT_Noxim/bin, so two
 # comparisons must never run at the same time).
 #
-# Build the two mappers once, on the login node, first:
+# Build Noxim and the two mappers on the login node first (after every pull):
+#     cd PAT-Noxim/PAT_Noxim/bin && make -j4 && cd ../../..
 #     cd HotSpot-7.0/standard/pair_algorithm
 #     verify/build_mapper.sh new_baseline.cpp baseline_program
 #     verify/build_mapper.sh new.cpp new_program
@@ -22,8 +23,9 @@
 #     sbatch hpc/run_final.slurm                       # graph3, 10 seeds, epochs 50 and 100
 #     sbatch hpc/run_final.slurm <graph.xml> <seeds> <sim> "<epochs>"
 #
-# Results: PAT-Noxim/PAT_Noxim/bin/results_final/<graph>_e<epoch>/ (raw runs)
-#          and results_final/<graph>_e<epoch>.txt (the table).
+# Results: PAT-Noxim/PAT_Noxim/bin/results_final/<graph>_e<epoch>/ (raw runs),
+#          results_final/<graph>_e<epoch>.txt (the table) and
+#          results_final/<graph>_e<epoch>_audit.txt (Phase 1 checks on it).
 
 set -e
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
@@ -58,12 +60,15 @@ for EPOCH in $EPOCHS; do
     echo "################ $NAME, epoch $EPOCH, $SEEDS seeds   ($(date '+%F %T'))"
     # the first comparison makes the static table; later ones reuse it
     REUSE=$([ $first = 1 ] && echo 0 || echo 1)
-    OUT_DIR=results_final/$TAG REUSE_BASELINE=$REUSE \
+    OUT_DIR=results_final/$TAG REUSE_BASELINE=$REUSE KEEP_FULL=1 \
         VARIANTS_FILE=$BIN/variants_final.txt \
         "$BIN/compare_variants.sh" "$SIM" "$EPOCH" "$GRAPH" "$SEEDS" \
         | tee "$BIN/results_final/$TAG.log"
     # the table alone, for the report
     ( cd "$BIN" && python3 compare_variants.py "results_final/$TAG" ) > "$BIN/results_final/$TAG.txt"
+    # Phase 1 checks on these very results (seed 1 kept every file)
+    ( cd "$BIN" && python3 audit_values.py "results_final/$TAG" \
+        --report "results_final/${TAG}_audit.txt" ) || echo "AUDIT FAILED for $TAG - see above"
     first=0
 done
 
