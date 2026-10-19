@@ -182,7 +182,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("root", type=Path)
+    ap.add_argument("root", type=Path, nargs="+",
+                    help="one results folder, or several to pool their seeds "
+                         "(each seed must appear in only one folder)")
     ap.add_argument("--reference", default="dynamic",
                     help="variant the others are compared against")
     ap.add_argument("--only",
@@ -197,10 +199,23 @@ def main() -> int:
     global TEST
     TEST = args.test
 
-    data = load(args.root)
+    data: dict = {}
+    for root in args.root:
+        for name, runs in load(root).items():
+            clash = set(runs) & set(data.get(name, {}))
+            if clash:
+                print(f"seed(s) {sorted(clash)} of '{name}' appear in more than one "
+                      "folder; pool only runs made with different seeds")
+                return 1
+            data.setdefault(name, {}).update(runs)
+    if len(args.root) > 1:
+        # pooled: keep only versions present in every folder
+        common = set.intersection(*(set(load(r)) for r in args.root))
+        data = {n: v for n, v in data.items() if n in common}
+        print(f"pooled {len(args.root)} folders: {', '.join(str(r) for r in args.root)}")
     static = data.pop("static", {})
     # list versions in the order of the variants file the comparison used
-    vfile = args.root / "variants.txt"
+    vfile = args.root[0] / "variants.txt"
     if vfile.is_file():
         order = [l.split()[0] for l in vfile.read_text().splitlines() if l.split()]
         data = {n: data[n] for n in sorted(data, key=lambda n: (
