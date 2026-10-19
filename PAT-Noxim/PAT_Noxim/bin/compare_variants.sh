@@ -56,8 +56,15 @@ echo "workload : $GRAPH"
 baseline_matches() {
     [ -f traffic_baseline.txt ] && [ -f task_ledger_baseline.json ] && python3 - "$GRAPH" <<'PY'
 import json, re, sys
-apps = len(set(re.findall(r'<node title="t(\d+)_', open(sys.argv[1]).read())))
-sys.exit(0 if len(json.load(open("task_ledger_baseline.json"))["apps"]) == apps else 1)
+# the table belongs to this graph only if every application's runtime (the
+# sum of its task weights) matches - a count alone cannot tell graph3 from a
+# time-scaled copy of it
+runtime = {}
+for app, w in re.findall(r'<node\s+title="t(\d+)_\d+"\s+label="[^"(]*\((\d+)\)"', open(sys.argv[1]).read()):
+    # the ledger numbers applications from 1, the graph from t0
+    runtime[int(app) + 1] = runtime.get(int(app) + 1, 0) + int(w)
+ledger = {int(a["id"]): int(a["runtime"]) for a in json.load(open("task_ledger_baseline.json"))["apps"]}
+sys.exit(0 if ledger == runtime else 1)
 PY
 }
 if [ "${REUSE_BASELINE:-0}" = 1 ] && baseline_matches; then
@@ -79,6 +86,20 @@ if [ "$EPOCH" = "auto" ]; then
 fi
 python3 check_horizon.py traffic_baseline.txt task_ledger_baseline.json "$SIM" | tail -3
 echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
+
+# Extra Noxim options for every run. Default "-clean 0": Noxim's "clean stage"
+# stops all packet injection (and drops queued packets) for the last
+# clean_stage_time cycles (default 3000) of every 10,000-cycle thermal period,
+# i.e. 30 % of any run longer than 7,000 cycles would carry no new traffic.
+# Runs shorter than 7,000 cycles (graph3) never reach it, so their results are
+# identical either way.
+NOXIM_ARGS=${NOXIM_ARGS:--clean 0}
+echo "noxim options: $NOXIM_ARGS"
+
+# temperature log of the last run (Noxim writes one line per thermal report,
+# every 10,000 cycles), kept per run as temperature.csv
+fresh_temp() { mkdir -p results/TEMP && rm -f results/TEMP/live_temperature.csv; }
+keep_temp() { [ -f results/TEMP/live_temperature.csv ] && cp results/TEMP/live_temperature.csv "$1/temperature.csv"; true; }
 
 # OUT_DIR keeps runs with different settings apart (default: variants/,
 # which is replaced on every run)
@@ -109,16 +130,18 @@ for rep in $(seq 1 "$REPS"); do
     # never changes anything, purely so Noxim writes a per-epoch state (with
     # per-tile energy) for it too; reload is atomic, so the table is untouched.
     rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static/seed_$SEED"
-    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+    fresh_temp
+    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
         -traffic table traffic_baseline.txt \
         -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
+    keep_temp "$OUT/static/seed_$SEED"
     python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
     if [ "$rep" -eq 1 ]; then
         # once: running in epoch chunks must not change the simulation itself
-        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_baseline.txt > "$OUT/static_plain_check.log" 2>&1
         A=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static/seed_$SEED.log")
         B=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static_plain_check.log")
@@ -136,8 +159,9 @@ for rep in $(seq 1 "$REPS"); do
         cp traffic_baseline.txt traffic_pair.txt
         cp task_ledger_baseline.json task_ledger.json
         rm -rf epoch_traffic && mkdir -p epoch_traffic
+        fresh_temp
         T0=$(date +%s)
-        env $ENVS ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" \
+        env $ENVS ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_pair.txt \
             -traffic_epoch_cycles "$EPOCH" \
             -traffic_epoch_dir epoch_traffic \
@@ -148,6 +172,7 @@ for rep in $(seq 1 "$REPS"); do
         echo "wall_seconds $(( $(date +%s) - T0 ))" >> "$OUT/$NAME/seed_$SEED.log"
         # keep what the loop analysis needs, not every table
         mkdir -p "$OUT/$NAME/seed_$SEED"
+        keep_temp "$OUT/$NAME/seed_$SEED"
         cp epoch_traffic/arming_log.jsonl epoch_traffic/completed_apps.json \
             "$OUT/$NAME/seed_$SEED/" 2>/dev/null
         LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)

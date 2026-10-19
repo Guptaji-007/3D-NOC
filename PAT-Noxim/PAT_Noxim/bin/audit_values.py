@@ -368,6 +368,17 @@ def table_from_logs(root: Path) -> dict:
                 h = json.loads(hj.read_text())
                 m["peak tile P"] = h.get("peak tile power")
                 m["peak region P"] = h.get("peak region power")
+            tc = vdir / f"seed_{seed}" / "temperature.csv"
+            if tc.is_file():
+                import csv
+                with tc.open() as handle:
+                    rows = list(csv.DictReader(handle))
+                if rows:
+                    peaks = [float(r["max_router_temperature"]) for r in rows]
+                    m["peak temp"] = max(peaks)
+                    m["avg temp"] = sum(float(r["average_router_temperature"])
+                                        for r in rows) / len(rows)
+                    m["hot reports"] = float(sum(t > 98.0 for t in peaks))
             data.setdefault(vdir.name, {})[seed] = m
     return data
 
@@ -404,7 +415,9 @@ def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
                  "max delay": "max delay (cyc)", "buffer wait": "avg buffer wait (cyc)",
                  "throughput": "avg throughput", "energy": "total energy (J)",
                  "dyn power": "avg dynamic power", "makespan": "makespan (cyc)",
-                 "peak tile P": "peak tile power", "peak region P": "peak region power"}
+                 "peak tile P": "peak tile power", "peak region P": "peak region power",
+                 "peak temp": "peak temp (C)", "avg temp": "avg temp (C)",
+                 "hot reports": "hot reports"}
     static = mine.get("static", {})
     ref = mine.get("dynamic", {})
     bad, cells = [], 0

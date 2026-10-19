@@ -42,6 +42,9 @@ METRICS = [
     ("peak tile power", "peak tile P"),
     ("peak region power", "peak region P"),
     ("peak hotspot ratio", "hotspot ratio"),
+    ("peak temp (C)", "peak temp"),
+    ("avg temp (C)", "avg temp"),
+    ("hot reports", "reports >98C"),
     ("placements", "placed live"),
     ("wall s", "wall s"),
 ]
@@ -65,6 +68,13 @@ def extras(log: Path) -> dict:
         for key in ("peak tile power", "peak region power", "peak hotspot ratio"):
             if isinstance(h.get(key), (int, float)):
                 out[key] = h[key]
+    temp = run / "temperature.csv"
+    if temp.is_file():
+        rows = [l.split(",") for l in temp.read_text().splitlines()[1:] if l.strip()]
+        if rows:
+            out["peak temp (C)"] = max(float(r[1]) for r in rows)
+            out["avg temp (C)"] = sum(float(r[2]) for r in rows) / len(rows)
+            out["hot reports"] = float(sum(1 for r in rows if float(r[1]) > 98.0))
     arming = run / "arming_log.jsonl"
     if arming.is_file():
         recs = [json.loads(l) for l in arming.read_text().splitlines() if l.strip()]
@@ -102,20 +112,58 @@ def critical(n: int) -> float:
     return T975.get(n - 1, 2.0)
 
 
-def paired(a: dict, b: dict, key: str):
+def _paired_stats(a: dict, b: dict, key: str):
+    """(seed-paired differences b - a, the a values) over seeds both have"""
     diffs, base = [], []
     for seed in sorted(set(a) & set(b)):
         x, y = a[seed].get(key), b[seed].get(key)
         if isinstance(x, (int, float)) and isinstance(y, (int, float)):
             diffs.append(y - x)
             base.append(x)
-    if not diffs or not any(base):
-        return None
+    return diffs, base
+
+
+def _mark(diffs: list) -> tuple[float, str]:
     n = len(diffs)
     mean = sum(diffs) / n
     sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
     se = sd / sqrt(n) if n > 1 else 0.0
+    if n == 1:
+        return mean, "1seed"  # one sample: no spread, so significance is undefined
+    if mean == 0:
+        return mean, "="
+    if se == 0 or abs(mean) > critical(n) * se:
+        return mean, "*"      # se == 0: the same non-zero difference in every seed
+    return mean, "ns"
+
+
+def paired_delta(a: dict, b: dict, key: str):
+    """Mean paired difference in the metric's own unit (e.g. degrees C)."""
+    diffs, _ = _paired_stats(a, b, key)
+    return _mark(diffs) if diffs else None
+
+
+# shown as differences in their own unit: a percentage of a Celsius
+# temperature, or of a count that is often 0, would mean nothing
+ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": ""}
+
+
+def cell(a: dict, b: dict, key: str) -> str:
+    if key in ABSOLUTE:
+        p = paired_delta(a, b, key)
+        return "-" if p is None else f"{p[0]:+.2f}{ABSOLUTE[key]} {p[1]}"
+    return fmt(paired(a, b, key))
+
+
+def paired(a: dict, b: dict, key: str):
+    diffs, base = _paired_stats(a, b, key)
+    if not diffs or not any(base):
+        return None
+    n = len(diffs)
+    mean = sum(diffs) / n
     pct = mean / (sum(base) / n) * 100
+    sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
+    se = sd / sqrt(n) if n > 1 else 0.0
     if n == 1:
         sig = "1seed"  # one sample: no spread, so significance is undefined
     elif mean == 0:
@@ -247,9 +295,9 @@ def main() -> int:
         print(f"\n{label:<14}" + "".join(
             f"{_mean(data[n], key):>{width * 2}}" for n in names))
         print(f"{'  vs static':<14}" + "".join(
-            f"{fmt(paired(static, data[n], key)):>{width * 2}}" for n in names))
+            f"{cell(static, data[n], key):>{width * 2}}" for n in names))
         print(f"{'  vs ' + args.reference:<14}" + "".join(
-            f"{('-' if n == args.reference else fmt(paired(ref, data[n], key))):>{width * 2}}"
+            f"{('-' if n == args.reference else cell(ref, data[n], key)):>{width * 2}}"
             for n in names))
 
     print(f"\n{'loop activity (mean per run)':<30}")
@@ -270,7 +318,8 @@ def main() -> int:
 COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("max delay (cyc)", "max delay"), ("avg buffer wait (cyc)", "buffer"),
            ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
-           ("peak tile power", "tile P"), ("total energy (J)", "energy")]
+           ("peak tile power", "tile P"), ("total energy (J)", "energy"),
+           ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp")]
 
 
 def print_compact(static: dict, data: dict, reference: str) -> int:
@@ -278,18 +327,21 @@ def print_compact(static: dict, data: dict, reference: str) -> int:
     seeds = len(static)
     print(f"\n{seeds} seeds; each cell = mean paired difference, * = {_rule(seeds)}")
     blocks = [(reference, data.get(reference, {})), ("static", static)]
+    # temperature columns only when the runs reached a thermal report
+    have = {k for runs in data.values() for m in runs.values() for k in m}
+    cols = [(k, l) for k, l in COMPACT if k not in ABSOLUTE or k in have]
     for ref_name, ref in blocks:
         if not ref:
             continue
         rows = [n for n in data if n != ref_name]
         print(f"\nvs {ref_name}")
-        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in COMPACT))
+        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in cols))
         tests = stars = 0
         for n in rows:
             cells = []
-            for key, _ in COMPACT:
-                p = paired(ref, data[n], key)
-                cells.append(fmt(p))
+            for key, _ in cols:
+                p = paired_delta(ref, data[n], key) if key in ABSOLUTE else paired(ref, data[n], key)
+                cells.append(cell(ref, data[n], key))
                 if p and p[1] in ("*", "ns"):
                     tests += 1
                     stars += p[1] == "*"
