@@ -98,8 +98,16 @@ echo "noxim options: $NOXIM_ARGS"
 
 # temperature log of the last run (Noxim writes one line per thermal report,
 # every 10,000 cycles), kept per run as temperature.csv
-fresh_temp() { mkdir -p results/TEMP && rm -f results/TEMP/live_temperature.csv; }
-keep_temp() { [ -f results/TEMP/live_temperature.csv ] && cp results/TEMP/live_temperature.csv "$1/temperature.csv"; true; }
+# Also the per-router STEADY-STATE temperatures Noxim computes at the end of a
+# run (results/TEMP/RouterTemp*, after "#Steady State Temp."), as router_temp.txt
+fresh_temp() { mkdir -p results/TEMP && rm -f results/TEMP/live_temperature.csv results/TEMP/RouterTemp*; }
+keep_temp() {
+    [ -f results/TEMP/live_temperature.csv ] && cp results/TEMP/live_temperature.csv "$1/temperature.csv"
+    local rt
+    rt=$(ls -t results/TEMP/RouterTemp* 2>/dev/null | head -1)
+    [ -n "$rt" ] && cp "$rt" "$1/router_temp.txt"
+    true
+}
 
 # OUT_DIR keeps runs with different settings apart (default: variants/,
 # which is replaced on every run)

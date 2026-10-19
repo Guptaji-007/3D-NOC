@@ -45,6 +45,8 @@ METRICS = [
     ("peak temp (C)", "peak temp"),
     ("avg temp (C)", "avg temp"),
     ("hot reports", "reports >98C"),
+    ("steady peak (C)", "steady peak"),
+    ("steady avg (C)", "steady avg"),
     ("placements", "placed live"),
     ("wall s", "wall s"),
 ]
@@ -75,6 +77,12 @@ def extras(log: Path) -> dict:
             out["peak temp (C)"] = max(float(r[1]) for r in rows)
             out["avg temp (C)"] = sum(float(r[2]) for r in rows) / len(rows)
             out["hot reports"] = float(sum(1 for r in rows if float(r[1]) > 98.0))
+    rt = run / "router_temp.txt"
+    if rt.is_file():
+        st = steady_temps(rt)
+        if st:
+            out["steady peak (C)"] = max(st)
+            out["steady avg (C)"] = sum(st) / len(st)
     arming = run / "arming_log.jsonl"
     if arming.is_file():
         recs = [json.loads(l) for l in arming.read_text().splitlines() if l.strip()]
@@ -145,7 +153,28 @@ def paired_delta(a: dict, b: dict, key: str):
 
 # shown as differences in their own unit: a percentage of a Celsius
 # temperature, or of a count that is often 0, would mean nothing
-ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": ""}
+ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
+            "steady peak (C)": " C", "steady avg (C)": " C"}
+
+
+def steady_temps(path: Path, gw: int = 16, gl: int = 8) -> list[float]:
+    """Per-router steady-state temperatures (C) from Noxim's RouterTemp log:
+    after the last '#Steady State Temp.' line, one 'XYz = [' block per layer
+    of gl rows x (gw values + a 0 pad), then an all-zero pad row."""
+    lines = path.read_text(errors="replace").splitlines()
+    marks = [i for i, l in enumerate(lines) if l.startswith("#Steady State Temp")]
+    if not marks:
+        return []
+    temps, rows, inside = [], 0, False
+    for line in lines[marks[-1] + 1:]:
+        if line.startswith("XY") and line.rstrip().endswith("["):
+            inside, rows = True, 0
+        elif inside and line.strip() == "]":
+            inside = False
+        elif inside and rows < gl:
+            temps += [float(v) for v in line.split()[:gw]]
+            rows += 1
+    return temps
 
 
 def cell(a: dict, b: dict, key: str) -> str:
@@ -319,7 +348,8 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("max delay (cyc)", "max delay"), ("avg buffer wait (cyc)", "buffer"),
            ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
            ("peak tile power", "tile P"), ("total energy (J)", "energy"),
-           ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp")]
+           ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
+           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg")]
 
 
 def print_compact(static: dict, data: dict, reference: str) -> int:

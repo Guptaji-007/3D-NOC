@@ -379,6 +379,18 @@ def table_from_logs(root: Path) -> dict:
                     m["avg temp"] = sum(float(r["average_router_temperature"])
                                         for r in rows) / len(rows)
                     m["hot reports"] = float(sum(t > 98.0 for t in peaks))
+            rt = vdir / f"seed_{seed}" / "router_temp.txt"
+            if rt.is_file():
+                text = rt.read_text(errors="replace")
+                at = text.rfind("#Steady State Temp")
+                if at >= 0:
+                    vals = []
+                    for block in re.findall(r"XY\d+ = \[\n(.*?)\n\]", text[at:], re.S):
+                        for row in block.split("\n")[:8]:     # 8 rows of 16, then pads
+                            vals += [float(v) for v in row.split("\t")[:16]]
+                    if vals:
+                        m["steady peak"] = max(vals)
+                        m["steady avg"] = sum(vals) / len(vals)
             data.setdefault(vdir.name, {})[seed] = m
     return data
 
@@ -417,7 +429,8 @@ def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
                  "dyn power": "avg dynamic power", "makespan": "makespan (cyc)",
                  "peak tile P": "peak tile power", "peak region P": "peak region power",
                  "peak temp": "peak temp (C)", "avg temp": "avg temp (C)",
-                 "hot reports": "hot reports"}
+                 "hot reports": "hot reports",
+                 "steady peak": "steady peak (C)", "steady avg": "steady avg (C)"}
     static = mine.get("static", {})
     ref = mine.get("dynamic", {})
     bad, cells = [], 0
