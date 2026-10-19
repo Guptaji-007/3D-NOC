@@ -101,7 +101,9 @@ keep_full() {   # keep_full <run dir> <initial table> <log>
 }
 
 for rep in $(seq 1 "$REPS"); do
-    SEED=$(( 1000 + rep ))
+    # SEED_BASE=1010 gives seeds 1011, 1012, ... (fresh seeds for a
+    # confirmation run); default 1000 gives 1001, 1002, ...
+    SEED=$(( ${SEED_BASE:-1000} + rep ))
     echo "==> [seed $SEED] static"
     # The static schedule runs through the epoch loop with a generator that
     # never changes anything, purely so Noxim writes a per-epoch state (with
