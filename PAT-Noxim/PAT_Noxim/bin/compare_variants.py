@@ -191,12 +191,20 @@ def main() -> int:
     ap.add_argument("--test", choices=("t", "2se"), default="t",
                     help="significance rule: paired t-test at 5 %% (default) "
                          "or the older |mean| > 2 standard errors")
+    ap.add_argument("--compact", action="store_true",
+                    help="one row per variant, one column per metric (for sweeps)")
     args = ap.parse_args()
     global TEST
     TEST = args.test
 
     data = load(args.root)
     static = data.pop("static", {})
+    # list versions in the order of the variants file the comparison used
+    vfile = args.root / "variants.txt"
+    if vfile.is_file():
+        order = [l.split()[0] for l in vfile.read_text().splitlines() if l.split()]
+        data = {n: data[n] for n in sorted(data, key=lambda n: (
+            order.index(n) if n in order else len(order), n))}
     if args.only:
         keep = [v.strip() for v in args.only.split(",")]
         missing = [v for v in keep if v not in data]
@@ -204,6 +212,8 @@ def main() -> int:
             print(f"no results for {missing}; have {sorted(data)}")
             return 1
         data = {v: data[v] for v in keep}
+    if args.compact:
+        return print_compact(static, data, args.reference)
     if len(data) == 2:
         dyn_name, heat_name = list(data)
         print_simple(static, data[dyn_name], data[heat_name], len(static))
@@ -239,6 +249,44 @@ def main() -> int:
     if gate:
         print(f"\nWARNING: delivered volume differs from static by more than 5% for "
               f"{gate}; their latency/energy rows are not a fair comparison.")
+    return 0
+
+
+COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
+           ("max delay (cyc)", "max delay"), ("avg buffer wait (cyc)", "buffer"),
+           ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
+           ("peak tile power", "tile P"), ("total energy (J)", "energy")]
+
+
+def print_compact(static: dict, data: dict, reference: str) -> int:
+    """Rows = variants, columns = metrics; one block per comparison."""
+    seeds = len(static)
+    print(f"\n{seeds} seeds; each cell = mean paired difference, * = {_rule(seeds)}")
+    blocks = [(reference, data.get(reference, {})), ("static", static)]
+    for ref_name, ref in blocks:
+        if not ref:
+            continue
+        rows = [n for n in data if n != ref_name]
+        print(f"\nvs {ref_name}")
+        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in COMPACT))
+        tests = stars = 0
+        for n in rows:
+            cells = []
+            for key, _ in COMPACT:
+                p = paired(ref, data[n], key)
+                cells.append(fmt(p))
+                if p and p[1] in ("*", "ns"):
+                    tests += 1
+                    stars += p[1] == "*"
+            print(f"{n:<10}" + "".join(f"{c:>12}" for c in cells))
+        if tests:
+            print(f"  {stars} of {tests} differences marked *; about {0.05 * tests:.1f} "
+                  "would be marked * by chance alone (5 % each), so a lone * that does not "
+                  "fit a trend across settings is weak evidence")
+    gate = [n for n in data
+            if (p := paired(static, data[n], "received flits")) and abs(p[0]) > 5]
+    if gate:
+        print(f"\nWARNING: delivered volume differs from static by more than 5% for {gate}")
     return 0
 
 

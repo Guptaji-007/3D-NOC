@@ -84,6 +84,8 @@ echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
 # which is replaced on every run)
 OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
+# the exact versions and settings of this comparison, kept with its results
+echo "$VARIANTS" > "$OUT/variants.txt"
 
 # KEEP_FULL=<k>: for the first k seeds, keep EVERY file of each run (all
 # per-epoch states and tables, resume files, the run's ledger and log) in
