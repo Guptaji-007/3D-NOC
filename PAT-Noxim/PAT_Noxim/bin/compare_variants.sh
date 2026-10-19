@@ -125,6 +125,9 @@ for rep in $(seq 1 "$REPS"); do
     # SEED_BASE=1010 gives seeds 1011, 1012, ... (fresh seeds for a
     # confirmation run); default 1000 gives 1001, 1002, ...
     SEED=$(( ${SEED_BASE:-1000} + rep ))
+    # RUN_STATIC=0 / PLAIN_CHECK=0 / SKIP_TABLE=1 let a parallel job run only
+    # part of a comparison (hpc/submit_scaled.sh); the defaults run all of it
+    if [ "${RUN_STATIC:-1}" = 1 ]; then
     echo "==> [seed $SEED] static"
     # The static schedule runs through the epoch loop with a generator that
     # never changes anything, purely so Noxim writes a per-epoch state (with
@@ -139,7 +142,7 @@ for rep in $(seq 1 "$REPS"); do
     python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
-    if [ "$rep" -eq 1 ]; then
+    if [ "$rep" -eq 1 ] && [ "${PLAIN_CHECK:-1}" = 1 ]; then
         # once: running in epoch chunks must not change the simulation itself
         ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_baseline.txt > "$OUT/static_plain_check.log" 2>&1
@@ -152,6 +155,7 @@ for rep in $(seq 1 "$REPS"); do
             diff <(echo "$A") <(echo "$B") | head -8
         fi
     fi
+    fi   # RUN_STATIC
 
     echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do
         [ -z "$NAME" ] && continue
@@ -186,4 +190,4 @@ for rep in $(seq 1 "$REPS"); do
 done
 
 echo
-python3 compare_variants.py "$OUT"
+[ "${SKIP_TABLE:-0}" = 1 ] || python3 compare_variants.py "$OUT"
