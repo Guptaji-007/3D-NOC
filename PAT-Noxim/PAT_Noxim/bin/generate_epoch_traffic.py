@@ -122,16 +122,39 @@ def observed_series(history: list[dict],
 
     Snapshots older than a flow's placement epoch are skipped so a re-mapped
     application never inherits the previous occupant's delivery history.
+
+    One sample per snapshot: when two applications use the same (src, dst)
+    pair, that pair appears in a snapshot once per table row, all with the
+    same counter (Noxim counts per source at the destination). Appending each
+    row made one snapshot look like several, so the quiet rule ("unchanged
+    since the previous epoch") fired after a single epoch and ended both
+    applications early - seen when identical applications reuse each other's
+    cores (multimedia_mix: 1.3 % of the traffic lost).
+
+    Counts are taken relative to the placement: Noxim's counter for a
+    (src, dst) pair is cumulative and never reset, so an application placed on
+    cores an earlier one used inherits that application's packets. The last
+    count observed up to its placement epoch (the snapshot at that boundary is
+    taken before it starts) is subtracted; without this, the completion rule
+    counted the previous occupant's packets and ended the new application
+    early (multimedia_mix under JIT: 0.5 % of the traffic lost).
     """
     placed = placed or {}
     series: dict[tuple[int, int], list[int]] = {}
+    baseline: dict[tuple[int, int], int] = {}
     for state in history:
         epoch = int(state.get("epoch", 0))
+        snapshot: dict[tuple[int, int], int] = {}
         for flow in state["flows"]:
             key = (flow["src"], flow["dst"])
-            if epoch < placed.get(key, 0):
+            snapshot[key] = max(snapshot.get(key, 0), int(flow["received_packets"]))
+        for key, value in snapshot.items():
+            at = placed.get(key, 0)
+            if epoch <= at:
+                baseline[key] = value
+            if epoch < at:
                 continue
-            series.setdefault(key, []).append(int(flow["received_packets"]))
+            series.setdefault(key, []).append(value - baseline.get(key, 0) if at > 0 else value)
     return series
 
 
@@ -696,6 +719,20 @@ def main() -> int:
             # ledger is rewritten every epoch, so this is the only surviving
             # record of the stagger.
             origin[app_id] = on_first
+
+    # Delivery cannot end an application that still has injection budget.
+    # The 90 % rule (--done-fraction) calls an application done once most of
+    # its expected packets have arrived, but in the cycles it still had to run
+    # it would inject the rest; ending it there loses that traffic (multimedia_mix,
+    # 50-cycle epochs: DVOPD stopped at 350 of 353 cycles, 0.8 % of the
+    # traffic). The budget below is what ends an application: armed for its
+    # whole runtime means everything the static table contains was injected.
+    # Applications without edges have nothing to inject and stay done.
+    with_edges = {int(a["id"]) for a in ledger["apps"] if a["edges"]}
+    for app_id, st in list(status.items()):
+        if (st == "done" and app_id in with_edges and app_id not in known_done
+                and armed.get(app_id, 0) < runtime_of.get(app_id, 0)):
+            status[app_id] = "running"
 
     # Just-in-time mode (MAPPER_JIT, shared with the mapper): an application
     # whose scheduled start has not arrived has NOT started, whatever its flow

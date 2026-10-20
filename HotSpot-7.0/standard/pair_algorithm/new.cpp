@@ -1363,13 +1363,30 @@ void Thermal_block()
 
     free(act); // Added free() to prevent leak
 
+    double t_max = -1e300, t_min = 1e300;
+    int blocked = 0;
     for (int i = 0; i < Gh; i++)
         for (int j = 0; j < Gl; j++)
             for (int k = 0; k < Gw; k++)
             {
                 mesh[k][j][i].temp = get_max_grid_temperature(i * 2, k, j);
                 mesh[k][j][i].isnotBlocked = (mesh[k][j][i].temp < TEMP_THRESHOLD);
+                t_max = max(t_max, (double)mesh[k][j][i].temp);
+                t_min = min(t_min, (double)mesh[k][j][i].temp);
+                blocked += !mesh[k][j][i].isnotBlocked;
             }
+
+    // MAPPER_TEMP_LOG=<file>: one line per thermal round, so it can be checked
+    // whether TEMP_THRESHOLD ever blocks a tile. Placement is unaffected.
+    if (const char *path = getenv("MAPPER_TEMP_LOG"))
+    {
+        static int round_no = 0;
+        ofstream tlog(path, round_no == 0 ? ios::trunc : ios::app);
+        if (round_no == 0)
+            tlog << "# round max_temp min_temp blocked_tiles total_tiles threshold\n";
+        tlog << ++round_no << " " << t_max << " " << t_min << " " << blocked << " "
+             << Gw * Gl * Gh << " " << TEMP_THRESHOLD << "\n";
+    }
 }
 
 void free_mesh()

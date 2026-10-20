@@ -153,9 +153,11 @@ def main() -> int:
     if initial.is_file():
         sequence.append((initial.name, {(r["src"], r["dst"]) for r in read_traffic(initial)}))
     sequence += [(p.name, {(r["src"], r["dst"]) for r in rows}) for _, p, rows in tables]
+    number_of = {p.name: n for n, p, _ in tables}
 
     dropped: set = set()
     revived: list[str] = []
+    returned: list[tuple[str, set]] = []
     prev = None
     for name, s in sequence:
         if prev is not None:
@@ -164,8 +166,46 @@ def main() -> int:
         if back:
             revived.append(f"{name}: {len(back)} previously-dropped flows returned, "
                            f"e.g. {sorted(back)[:3]}")
+            returned.append((name, back))
         prev = s
-    if use_flow_proxy:
+    if use_flow_proxy and resumes:
+        # No per-epoch ledgers (the previous generator writes none), but the
+        # resume handoffs record the cores of every RUNNING application. A
+        # flow that comes back is legitimate when a core pair freed by a
+        # finished application has been given to a new one: it is then held
+        # by an application that is not finished. Table n's applications are
+        # those running in resume n (pinned) or in resume n+1 (placed at n);
+        # for the last table, the run's final ledger lists them.
+        placements = {n: read_resume(p)[1] for n, p in resumes.items()}
+        final_nodes = {}
+        if ledger_path.is_file():
+            for app in load_json(ledger_path).get("apps", []):
+                final_nodes[int(app["id"])] = {tn["node"] for tn in app.get("task_nodes", [])}
+        last_table = max(number_of.values(), default=0)
+        real, reused = [], 0
+        for name, back in returned:
+            n = number_of[name]
+            done_now = done_by_epoch.get(n, set())
+            holders: dict[int, set] = {}
+            for k in (n, n + 1):
+                for app, tasks in placements.get(k, {}).items():
+                    holders.setdefault(app, set()).update(tasks.values())
+            if n == last_table:
+                for app, nodes in final_nodes.items():
+                    holders.setdefault(app, set()).update(nodes)
+            for src, dst in sorted(back):
+                owner = [a for a, nodes in holders.items()
+                         if src in nodes and dst in nodes and a not in done_now]
+                if owner:
+                    reused += 1
+                else:
+                    real.append(f"{name}: flow ({src}, {dst}) returned and no unfinished "
+                                f"application holds both of its cores")
+        c.check("S5.9", "a flow that returns to the schedule belongs to an unfinished "
+                        f"application (core reuse; {reused} returning flows attributed "
+                        "through the resume placements)",
+                not real, "\n".join(real[:5]))
+    elif use_flow_proxy:
         c.check("S5.9", "a flow removed from the schedule never returns",
                 not revived, "\n".join(revived[:5]))
 

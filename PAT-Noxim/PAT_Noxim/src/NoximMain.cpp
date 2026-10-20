@@ -241,6 +241,16 @@ int sc_main(int arg_num, char *arg_vet[])
 					     << getCurrentCycleNum() << "; keeping current table" << endl;
 			}
 		}
+		// The loop writes no state at the final cycle (there is nothing left to
+		// regenerate). This one lets the per-tile counters be checked against
+		// the end-of-run statistics below, which cover the same cycles. Its
+		// name is outside runtime_state_epoch_*, so nothing that reads the
+		// per-epoch states sees it.
+		char final_filename[512];
+		snprintf(final_filename, sizeof(final_filename), "%s/runtime_state_final.json",
+			NoximGlobalParams::traffic_epoch_dir);
+		if (!n->writeRuntimeState(final_filename, epoch + 1, getCurrentCycleNum()))
+			cout << "Could not write runtime state " << final_filename << endl;
 	} else {
 		sc_start(NoximGlobalParams::simulation_time * CYCLE_PERIOD , SC_NS);
 	}

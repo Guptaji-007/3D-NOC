@@ -14,7 +14,8 @@
 # job (compare_variants.sh reuses working files in PAT_Noxim/bin, so two
 # comparisons must never run at the same time).
 #
-# Build the two mappers once, on the login node, first:
+# Build Noxim and the two mappers on the login node first (after every pull):
+#     cd PAT-Noxim/PAT_Noxim/bin && make -j4 && cd ../../..
 #     cd HotSpot-7.0/standard/pair_algorithm
 #     verify/build_mapper.sh new_baseline.cpp baseline_program
 #     verify/build_mapper.sh new.cpp new_program
@@ -22,8 +23,9 @@
 #     sbatch hpc/run_final.slurm                       # graph3, 10 seeds, epochs 50 and 100
 #     sbatch hpc/run_final.slurm <graph.xml> <seeds> <sim> "<epochs>"
 #
-# Results: PAT-Noxim/PAT_Noxim/bin/results_final/<graph>_e<epoch>/ (raw runs)
-#          and results_final/<graph>_e<epoch>.txt (the table).
+# Results: PAT-Noxim/PAT_Noxim/bin/results_final/<graph>_e<epoch>/ (raw runs),
+#          results_final/<graph>_e<epoch>.txt (the table) and
+#          results_final/<graph>_e<epoch>_audit.txt (Phase 1 checks on it).
 
 set -e
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
@@ -50,23 +52,32 @@ for m in baseline_program new_program; do
     [ -x "$MAPDIR/$m" ] || { echo "missing $MAPDIR/$m - build it on the login node (see header)"; exit 1; }
 done
 
-mkdir -p "$BIN/results_final"
+# VARIANTS / RESULTS / REUSE_FIRST are set by wrappers such as
+# hpc/run_sweep.slurm; the defaults are the Phase 2 comparison
+VARIANTS=${VARIANTS:-variants_final.txt}
+RES=${RESULTS:-results_final}
+[ -f "$BIN/$VARIANTS" ] || { echo "no $BIN/$VARIANTS"; exit 1; }
+mkdir -p "$BIN/$RES"
 first=1
 for EPOCH in $EPOCHS; do
     TAG=${NAME}_e${EPOCH}
     echo
     echo "################ $NAME, epoch $EPOCH, $SEEDS seeds   ($(date '+%F %T'))"
     # the first comparison makes the static table; later ones reuse it
-    REUSE=$([ $first = 1 ] && echo 0 || echo 1)
-    OUT_DIR=results_final/$TAG REUSE_BASELINE=$REUSE \
-        VARIANTS_FILE=$BIN/variants_final.txt \
+    REUSE=$([ $first = 1 ] && echo "${REUSE_FIRST:-0}" || echo 1)
+    OUT_DIR=$RES/$TAG REUSE_BASELINE=$REUSE KEEP_FULL=1 \
+        VARIANTS_FILE=$BIN/$VARIANTS \
         "$BIN/compare_variants.sh" "$SIM" "$EPOCH" "$GRAPH" "$SEEDS" \
-        | tee "$BIN/results_final/$TAG.log"
-    # the table alone, for the report
-    ( cd "$BIN" && python3 compare_variants.py "results_final/$TAG" ) > "$BIN/results_final/$TAG.txt"
+        | tee "$BIN/$RES/$TAG.log"
+    # the tables alone, for the report: full grid, and one row per version
+    ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" ) > "$BIN/$RES/$TAG.txt"
+    ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --compact ) > "$BIN/$RES/${TAG}_compact.txt"
+    # Phase 1 checks on these very results (seed 1 kept every file)
+    ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" \
+        --report "$RES/${TAG}_audit.txt" ) || echo "AUDIT FAILED for $TAG - see above"
     first=0
 done
 
 echo
 echo "done ($(date '+%F %T')). Tables:"
-ls -1 "$BIN"/results_final/*.txt
+ls -1 "$BIN/$RES"/*.txt

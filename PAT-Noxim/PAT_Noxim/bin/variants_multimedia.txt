@@ -1,0 +1,11 @@
+dynamic   ../../../HotSpot-7.0/standard/pair_algorithm/baseline_program  generate_epoch_traffic_baseline.py
+heat      ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
+gate      ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9
+congest   ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_GAMMA=1
+conly     ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=0 MAPPER_GAMMA=1
+a0        ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_ALPHA=0 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9
+b0        ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=0 MAPPER_HEAT_GATE=0.9
+b05       ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=0.5 MAPPER_HEAT_GATE=0.9
+b2        ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=2 MAPPER_HEAT_GATE=0.9
+c025      ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_GAMMA=0.25
+c05       ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_GAMMA=0.5

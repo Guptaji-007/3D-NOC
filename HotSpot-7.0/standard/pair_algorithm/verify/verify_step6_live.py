@@ -8,7 +8,8 @@ the first re-mapping. Applications that start at cycle 0 are always placed by
 the static plan (nothing has been measured yet), but those that start a little
 later are caught by a shorter epoch.
 
-  V1 the shorter epoch places more applications live
+  V1 the shorter epoch never places fewer applications live (correctness),
+     and places more of them (effect, when the long epoch misses some)
   V2 both runs still inject exactly the static volume and complete
   V3 no application is placed twice in the shorter-epoch run
 """
@@ -19,7 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vcommon import Checker, arming_log, epoch_dir, summary  # noqa
+from vcommon import Checker, arming_log, durable, epoch_dir, summary  # noqa
 
 
 def live(run: Path) -> tuple[set[int], Counter]:
@@ -37,8 +38,15 @@ def main() -> int:
     total = len(summary(short_run).get("runtime", {})) or "?"
     c.info(f"applications placed live: long epoch {len(a)}, short epoch {len(b)} "
            f"(of {total})")
-    c.check("V1 the shorter epoch places more applications live", len(b) > len(a),
-            f"{len(a)} -> {len(b)}")
+    c.check("V1 the shorter epoch never places fewer applications live",
+            len(b) >= len(a), f"{len(a)} -> {len(b)}")
+    late = sum(1 for o in durable(epoch_dir(long_run)).get("origin", {}).values() if o > 0)
+    if len(a) >= late:
+        c.info(f"V1 'more' NOT EXERCISED: the long epoch already places all {late} "
+               "late-starting applications live")
+    else:
+        c.effect("V1 the shorter epoch places more applications live",
+                 len(b) > len(a), f"{len(a)} -> {len(b)}")
     for label, run in (("long", long_run), ("short", short_run)):
         s = summary(run)
         c.check(f"V2 {label} epoch: volume {s.get('volume_error_pct', 0):+.2f}%, "

@@ -42,6 +42,11 @@ METRICS = [
     ("peak tile power", "peak tile P"),
     ("peak region power", "peak region P"),
     ("peak hotspot ratio", "hotspot ratio"),
+    ("peak temp (C)", "peak temp"),
+    ("avg temp (C)", "avg temp"),
+    ("hot reports", "reports >98C"),
+    ("steady peak (C)", "steady peak"),
+    ("steady avg (C)", "steady avg"),
     ("placements", "placed live"),
     ("wall s", "wall s"),
 ]
@@ -65,6 +70,19 @@ def extras(log: Path) -> dict:
         for key in ("peak tile power", "peak region power", "peak hotspot ratio"):
             if isinstance(h.get(key), (int, float)):
                 out[key] = h[key]
+    temp = run / "temperature.csv"
+    if temp.is_file():
+        rows = [l.split(",") for l in temp.read_text().splitlines()[1:] if l.strip()]
+        if rows:
+            out["peak temp (C)"] = max(float(r[1]) for r in rows)
+            out["avg temp (C)"] = sum(float(r[2]) for r in rows) / len(rows)
+            out["hot reports"] = float(sum(1 for r in rows if float(r[1]) > 98.0))
+    rt = run / "router_temp.txt"
+    if rt.is_file():
+        st = steady_temps(rt)
+        if st:
+            out["steady peak (C)"] = max(st)
+            out["steady avg (C)"] = sum(st) / len(st)
     arming = run / "arming_log.jsonl"
     if arming.is_file():
         recs = [json.loads(l) for l in arming.read_text().splitlines() if l.strip()]
@@ -102,20 +120,79 @@ def critical(n: int) -> float:
     return T975.get(n - 1, 2.0)
 
 
-def paired(a: dict, b: dict, key: str):
+def _paired_stats(a: dict, b: dict, key: str):
+    """(seed-paired differences b - a, the a values) over seeds both have"""
     diffs, base = [], []
     for seed in sorted(set(a) & set(b)):
         x, y = a[seed].get(key), b[seed].get(key)
         if isinstance(x, (int, float)) and isinstance(y, (int, float)):
             diffs.append(y - x)
             base.append(x)
-    if not diffs or not any(base):
-        return None
+    return diffs, base
+
+
+def _mark(diffs: list) -> tuple[float, str]:
     n = len(diffs)
     mean = sum(diffs) / n
     sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
     se = sd / sqrt(n) if n > 1 else 0.0
+    if n == 1:
+        return mean, "1seed"  # one sample: no spread, so significance is undefined
+    if mean == 0:
+        return mean, "="
+    if se == 0 or abs(mean) > critical(n) * se:
+        return mean, "*"      # se == 0: the same non-zero difference in every seed
+    return mean, "ns"
+
+
+def paired_delta(a: dict, b: dict, key: str):
+    """Mean paired difference in the metric's own unit (e.g. degrees C)."""
+    diffs, _ = _paired_stats(a, b, key)
+    return _mark(diffs) if diffs else None
+
+
+# shown as differences in their own unit: a percentage of a Celsius
+# temperature, or of a count that is often 0, would mean nothing
+ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
+            "steady peak (C)": " C", "steady avg (C)": " C"}
+
+
+def steady_temps(path: Path, gw: int = 16, gl: int = 8) -> list[float]:
+    """Per-router steady-state temperatures (C) from Noxim's RouterTemp log:
+    after the last '#Steady State Temp.' line, one 'XYz = [' block per layer
+    of gl rows x (gw values + a 0 pad), then an all-zero pad row."""
+    lines = path.read_text(errors="replace").splitlines()
+    marks = [i for i, l in enumerate(lines) if l.startswith("#Steady State Temp")]
+    if not marks:
+        return []
+    temps, rows, inside = [], 0, False
+    for line in lines[marks[-1] + 1:]:
+        if line.startswith("XY") and line.rstrip().endswith("["):
+            inside, rows = True, 0
+        elif inside and line.strip() == "]":
+            inside = False
+        elif inside and rows < gl:
+            temps += [float(v) for v in line.split()[:gw]]
+            rows += 1
+    return temps
+
+
+def cell(a: dict, b: dict, key: str) -> str:
+    if key in ABSOLUTE:
+        p = paired_delta(a, b, key)
+        return "-" if p is None else f"{p[0]:+.2f}{ABSOLUTE[key]} {p[1]}"
+    return fmt(paired(a, b, key))
+
+
+def paired(a: dict, b: dict, key: str):
+    diffs, base = _paired_stats(a, b, key)
+    if not diffs or not any(base):
+        return None
+    n = len(diffs)
+    mean = sum(diffs) / n
     pct = mean / (sum(base) / n) * 100
+    sd = sqrt(sum((d - mean) ** 2 for d in diffs) / (n - 1)) if n > 1 else 0.0
+    se = sd / sqrt(n) if n > 1 else 0.0
     if n == 1:
         sig = "1seed"  # one sample: no spread, so significance is undefined
     elif mean == 0:
@@ -182,7 +259,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("root", type=Path)
+    ap.add_argument("root", type=Path, nargs="+",
+                    help="one results folder, or several to pool their seeds "
+                         "(each seed must appear in only one folder)")
     ap.add_argument("--reference", default="dynamic",
                     help="variant the others are compared against")
     ap.add_argument("--only",
@@ -191,12 +270,33 @@ def main() -> int:
     ap.add_argument("--test", choices=("t", "2se"), default="t",
                     help="significance rule: paired t-test at 5 %% (default) "
                          "or the older |mean| > 2 standard errors")
+    ap.add_argument("--compact", action="store_true",
+                    help="one row per variant, one column per metric (for sweeps)")
     args = ap.parse_args()
     global TEST
     TEST = args.test
 
-    data = load(args.root)
+    data: dict = {}
+    for root in args.root:
+        for name, runs in load(root).items():
+            clash = set(runs) & set(data.get(name, {}))
+            if clash:
+                print(f"seed(s) {sorted(clash)} of '{name}' appear in more than one "
+                      "folder; pool only runs made with different seeds")
+                return 1
+            data.setdefault(name, {}).update(runs)
+    if len(args.root) > 1:
+        # pooled: keep only versions present in every folder
+        common = set.intersection(*(set(load(r)) for r in args.root))
+        data = {n: v for n, v in data.items() if n in common}
+        print(f"pooled {len(args.root)} folders: {', '.join(str(r) for r in args.root)}")
     static = data.pop("static", {})
+    # list versions in the order of the variants file the comparison used
+    vfile = args.root[0] / "variants.txt"
+    if vfile.is_file():
+        order = [l.split()[0] for l in vfile.read_text().splitlines() if l.split()]
+        data = {n: data[n] for n in sorted(data, key=lambda n: (
+            order.index(n) if n in order else len(order), n))}
     if args.only:
         keep = [v.strip() for v in args.only.split(",")]
         missing = [v for v in keep if v not in data]
@@ -204,6 +304,8 @@ def main() -> int:
             print(f"no results for {missing}; have {sorted(data)}")
             return 1
         data = {v: data[v] for v in keep}
+    if args.compact:
+        return print_compact(static, data, args.reference)
     if len(data) == 2:
         dyn_name, heat_name = list(data)
         print_simple(static, data[dyn_name], data[heat_name], len(static))
@@ -222,9 +324,9 @@ def main() -> int:
         print(f"\n{label:<14}" + "".join(
             f"{_mean(data[n], key):>{width * 2}}" for n in names))
         print(f"{'  vs static':<14}" + "".join(
-            f"{fmt(paired(static, data[n], key)):>{width * 2}}" for n in names))
+            f"{cell(static, data[n], key):>{width * 2}}" for n in names))
         print(f"{'  vs ' + args.reference:<14}" + "".join(
-            f"{('-' if n == args.reference else fmt(paired(ref, data[n], key))):>{width * 2}}"
+            f"{('-' if n == args.reference else cell(ref, data[n], key)):>{width * 2}}"
             for n in names))
 
     print(f"\n{'loop activity (mean per run)':<30}")
@@ -239,6 +341,49 @@ def main() -> int:
     if gate:
         print(f"\nWARNING: delivered volume differs from static by more than 5% for "
               f"{gate}; their latency/energy rows are not a fair comparison.")
+    return 0
+
+
+COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
+           ("max delay (cyc)", "max delay"), ("avg buffer wait (cyc)", "buffer"),
+           ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
+           ("peak tile power", "tile P"), ("total energy (J)", "energy"),
+           ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
+           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg")]
+
+
+def print_compact(static: dict, data: dict, reference: str) -> int:
+    """Rows = variants, columns = metrics; one block per comparison."""
+    seeds = len(static)
+    print(f"\n{seeds} seeds; each cell = mean paired difference, * = {_rule(seeds)}")
+    blocks = [(reference, data.get(reference, {})), ("static", static)]
+    # temperature columns only when the runs reached a thermal report
+    have = {k for runs in data.values() for m in runs.values() for k in m}
+    cols = [(k, l) for k, l in COMPACT if k not in ABSOLUTE or k in have]
+    for ref_name, ref in blocks:
+        if not ref:
+            continue
+        rows = [n for n in data if n != ref_name]
+        print(f"\nvs {ref_name}")
+        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in cols))
+        tests = stars = 0
+        for n in rows:
+            cells = []
+            for key, _ in cols:
+                p = paired_delta(ref, data[n], key) if key in ABSOLUTE else paired(ref, data[n], key)
+                cells.append(cell(ref, data[n], key))
+                if p and p[1] in ("*", "ns"):
+                    tests += 1
+                    stars += p[1] == "*"
+            print(f"{n:<10}" + "".join(f"{c:>12}" for c in cells))
+        if tests:
+            print(f"  {stars} of {tests} differences marked *; about {0.05 * tests:.1f} "
+                  "would be marked * by chance alone (5 % each), so a lone * that does not "
+                  "fit a trend across settings is weak evidence")
+    gate = [n for n in data
+            if (p := paired(static, data[n], "received flits")) and abs(p[0]) > 5]
+    if gate:
+        print(f"\nWARNING: delivered volume differs from static by more than 5% for {gate}")
     return 0
 
 
