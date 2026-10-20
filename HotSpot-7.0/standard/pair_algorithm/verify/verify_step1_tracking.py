@@ -7,8 +7,10 @@
 It must have been produced by the step-1 generator (arming_log.jsonl,
 ledger_epoch_*.json). --prev is the same workload run with the previous
 algorithm (frozen mapper + frozen generator); tables are compared epoch by
-epoch and every difference must be explained by a deferral the old code
-mishandled.
+epoch and every difference must be explained by one of the two defects of
+the old code: a deferral it mishandled, or a (src, dst) pair shared by two
+applications in one snapshot, which its completion rule read as "no change
+since the last epoch" and so ended both applications early.
 """
 from __future__ import annotations
 
@@ -20,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vcommon import (Checker, arming_log, durable, epoch_dir, ledgers,  # noqa
-                     read_resume, resumes, summary, tables)
+                     read_resume, resumes, states, summary, tables)
 
 
 def main() -> int:
@@ -116,9 +118,28 @@ def main() -> int:
         differ = [n for n in common if not filecmp.cmp(mine[n], theirs[n],
                                                        shallow=False)]
         deferred_at = {r["epoch"] for r in log if r.get("deferred")}
-        # the old code first goes wrong one epoch AFTER a deferral
+        # epochs whose snapshot (in the previous run) lists one (src, dst)
+        # pair more than once with packets received: the old per-row series
+        # turns that into a false "quiet" flow at that very boundary
+        shared_at = set()
+        for n, path in states(pd).items():
+            seen, dup = set(), False
+            for f in json.loads(path.read_text()).get("flows", []):
+                key = (f["src"], f["dst"])
+                if key in seen and int(f.get("received_packets", 0)) > 0:
+                    dup = True
+                    break
+                seen.add(key)
+            if dup:
+                shared_at.add(n)
+        # the old code first goes wrong one epoch AFTER a deferral, and AT a
+        # boundary with a shared pair; everything later inherits the change
         explained = [n for n in differ
-                     if any(k < n for k in deferred_at)]
+                     if any(k < n for k in deferred_at)
+                     or any(k <= n for k in shared_at)]
+        if shared_at:
+            c.info(f"previous run: a core pair shared by two applications in "
+                   f"{len(shared_at)} snapshots (first at epoch {min(shared_at)})")
         c.info(f"vs previous algorithm: {len(common)} epochs compared, "
                f"{len(differ)} tables differ, {len(set(mine) ^ set(theirs))} "
                "epochs present in only one run")

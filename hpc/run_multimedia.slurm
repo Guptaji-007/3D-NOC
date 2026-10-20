@@ -23,5 +23,6 @@ cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ -d PAT-Noxim ] || [ ! -d ../PAT-Noxim ] || cd ..
 GRAPH=HotSpot-7.0/standard/applications/multimedia_mix.xml
 [ -f "$GRAPH" ] || { echo "no $GRAPH - see the header of make_multimedia_mix.py"; exit 1; }
-VARIANTS=variants_multimedia.txt RESULTS=results_multimedia REUSE_FIRST=1 \
-    exec bash hpc/run_final.slurm "$GRAPH" 10 "${1:-SIM_PLACEHOLDER}" "50 100"
+# sim: default auto = 2 x the static schedule + 100 cycles (graph3: 1200 for 559)
+VARIANTS=variants_multimedia.txt RESULTS=results_multimedia REUSE_FIRST=1 AUTO_SIM_PERCENT=100 \
+    exec bash hpc/run_final.slurm "$GRAPH" 10 "${1:-auto}" "50 100"

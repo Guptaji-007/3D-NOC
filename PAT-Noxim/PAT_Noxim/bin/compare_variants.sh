@@ -78,7 +78,10 @@ fi
 
 HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
 if [ "$SIM" = "auto" ]; then
-    SIM=$(( HORIZON + HORIZON / 10 + 100 ))
+    # AUTO_SIM_PERCENT: margin after the static schedule ends (default 10 %).
+    # Just-in-time runs finish later than static (graph3: up to ~35 %), so
+    # comparisons of them use 100 (sim = 2 x horizon, as graph3's 1200/559).
+    SIM=$(( HORIZON + HORIZON * ${AUTO_SIM_PERCENT:-10} / 100 + 100 ))
     [ "$SIM" -gt 5000000 ] && { echo "horizon $HORIZON too long for auto; pass an explicit sim"; exit 1; }
 fi
 if [ "$EPOCH" = "auto" ]; then
