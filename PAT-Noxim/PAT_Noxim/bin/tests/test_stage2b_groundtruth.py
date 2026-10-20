@@ -69,10 +69,15 @@ def main() -> int:
 
     # High-water mark per flow across the whole run. A flow vanishes from the
     # state files once its application is dropped, so the last state alone is
-    # not the total - we must accumulate maxima across every epoch.
+    # not the total - we must accumulate maxima across every epoch. Noxim also
+    # writes runtime_state_final.json at the very end of the run: it adds what
+    # still-listed flows delivered after the last epoch boundary (the drain).
     hw_flits: dict[tuple[int, int], int] = {}
     hw_packets: dict[tuple[int, int], int] = {}
-    for _, p in states:
+    snapshots = [p for _, p in states]
+    if (epoch_dir / "runtime_state_final.json").is_file():
+        snapshots.append(epoch_dir / "runtime_state_final.json")
+    for p in snapshots:
         for f in load_json(p)["flows"]:
             k = (f["src"], f["dst"])
             hw_flits[k] = max(hw_flits.get(k, 0), int(f["received_flits"]))
