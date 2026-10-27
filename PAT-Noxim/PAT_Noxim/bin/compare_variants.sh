@@ -101,6 +101,36 @@ if [ "$STATIC_ORDER" != file ]; then
     make_plan file traffic_fileorder.txt task_ledger_fileorder.json
 fi
 
+# EXTRA_STATIC="name:algorithm_dir ...": other mappers' static plans, simulated
+# on the same seeds as extra rows "static_<name>" - the PAIR paper's baselines,
+# e.g. "onruntime:onruntime_algorithm hybrid_dpso:hybrid_dpso_algorithm". Each
+# algorithm_dir is next to pair_algorithm/ and has a built new_program. Their
+# TSV edges, node layer and mapping time come from the report they print.
+EXTRA_STATIC=${EXTRA_STATIC:-}
+graph_sum=$(cksum < "$GRAPH" | awk '{print $1}')
+for spec in $EXTRA_STATIC; do
+    name=${spec%%:*}; alg=$BASE/HotSpot-7.0/standard/${spec#*:}
+    [ -x "$alg/new_program" ] || { echo "no $alg/new_program - build it first"; exit 1; }
+    if [ "${REUSE_BASELINE:-0}" = 1 ] && [ -f "traffic_$name.txt" ] \
+        && [ "$(cat "traffic_$name.txt.graph" 2>/dev/null)" = "$graph_sum" ]; then
+        echo "==> static plan ($name): reusing traffic_$name.txt (REUSE_BASELINE=1)"
+        continue
+    fi
+    echo "==> static plan ($name)"
+    mkdir -p "$alg/mapping"
+    ( cd "$alg" && ./new_program "$GRAPH" > /dev/null 2>&1 ) || { echo "$name mapper failed"; exit 1; }
+    cp "$alg/mapping/test_traffic.txt" "traffic_$name.txt"
+    cp "$(ls "$alg"/mapping/*report_values.txt | head -1)" "report_$name.txt"
+    echo "$graph_sum" > "traffic_$name.txt.graph"
+done
+# all plans must carry the same traffic (rate x active time), or the rows are
+# not comparable - report it loudly rather than compare unequal workloads
+for t in traffic_baseline.txt traffic_fileorder.txt $(for spec in $EXTRA_STATIC; do echo "traffic_${spec%%:*}.txt"; done); do
+    [ -f "$t" ] || continue
+    awk -v f="$t" 'NF && $1 !~ /^%/ {v += $3 * ($6 - $5); if ($6 > h) h = $6}
+        END {printf "    %-26s volume %9.1f packets, schedule ends at cycle %d\n", f, v, h}' "$t"
+done
+
 HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
 if [ "$SIM" = "auto" ]; then
     # AUTO_SIM_PERCENT: margin after the static schedule ends (default 10 %).
@@ -208,6 +238,21 @@ for rep in $(seq 1 "$REPS"); do
         rm -f task_ledger.json
         keep_full "$OUT/static_fileorder/seed_$SEED" traffic_fileorder.txt "$OUT/static_fileorder/seed_$SEED.log"
     fi
+    for spec in $EXTRA_STATIC; do
+        name=${spec%%:*}
+        echo "==> [seed $SEED] static_$name"
+        rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_$name/seed_$SEED"
+        fresh_temp
+        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+            -traffic table "traffic_$name.txt" \
+            -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
+            -traffic_epoch_generator keep_table_generator.py > "$OUT/static_$name/seed_$SEED.log" 2>&1
+        keep_temp "$OUT/static_$name/seed_$SEED"
+        python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
+        python3 paper_metrics.py --report "report_$name.txt" \
+            --json "$OUT/static_$name/seed_$SEED/paper.json" > /dev/null
+        rm -f task_ledger.json
+    done
     fi   # RUN_STATIC
 
     echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do

@@ -3,6 +3,12 @@
 
     python3 paper_metrics.py --initial task_ledger.json [--epochs epoch_traffic/]
                              [--arrivals arrivals.json] [--json out.json]
+    python3 paper_metrics.py --report <mapper>_report_values.txt [--json out.json]
+
+The second form is for the baseline mappers (Onruntime, Hybrid DPSO), which
+write no ledger: TSV edges, node layer and mapping time are taken from the
+report they print, which uses the same definitions as PAIR's. Waiting time
+needs per-application start times, so it is not available for them.
 
 PAIR paper (same definitions as pair_algorithm/new.cpp's report):
   edges_on_tsv    fraction of all application edges whose two tasks are on
@@ -53,12 +59,28 @@ def app_entries(ledger: dict) -> dict[int, dict]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--initial", type=Path, required=True)
+    ap.add_argument("--initial", type=Path)
+    ap.add_argument("--report", type=Path,
+                    help="a mapper's *_report_values.txt (baseline mappers)")
     ap.add_argument("--epochs", type=Path)
     ap.add_argument("--arrivals", type=Path)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
 
+    if args.report:
+        text = args.report.read_text(errors="replace")
+        grab = lambda pat: (float(m.group(1)) if (m := re.search(pat, text)) else None)
+        out = {"edges_on_tsv": grab(r"Avg Edges on tsv:\s*([\d.eE+-]+)"),
+               "avg_node_layer": grab(r"Avg node layer:\s*([\d.eE+-]+)"),
+               "wait_mean": None, "wait_max": None,
+               "mapper_seconds": grab(r"Running time:\s*([\d.eE+-]+)")}
+        if args.json:
+            args.json.write_text(json.dumps(out, indent=2))
+        for k, v in out.items():
+            print(f"{k:16}{v}")
+        return 0
+    if not args.initial:
+        ap.error("--initial (or --report) is required")
     initial = json.loads(args.initial.read_text())
     mesh = initial["mesh"]
     layer_size = int(mesh["gw"]) * int(mesh["gl"])

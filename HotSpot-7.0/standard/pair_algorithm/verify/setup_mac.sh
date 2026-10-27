@@ -42,6 +42,7 @@ cat > "$M/shim/bits/stdc++.h" <<'H'
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <queue>
 #include <set>
 #include <sstream>
