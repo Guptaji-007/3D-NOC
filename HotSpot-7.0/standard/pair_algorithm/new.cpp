@@ -79,6 +79,23 @@ double place_gamma = 0.0;
 // above this fraction of the hottest tile are not offered for placement - the
 // live counterpart of the static path's TEMP_THRESHOLD block. 0 = off.
 double place_heat_gate = 0.0;
+// Early start (resume mode with JIT): once every application whose turn has
+// come is placed, applications whose planned start is still in the future
+// are placed now if a region is free, in order of planned start, and start at
+// this epoch boundary. All applications of the workload are queued from
+// cycle 0 - the static plan only delays them for lack of cores - so starting
+// one early does not run it before it exists. An application that does not
+// fit simply keeps waiting for its turn (not a deferral). Off by default.
+bool place_early = false;
+// Queue order (MAPPER_ORDER=lpt / --lpt): offer applications longest
+// (remaining) runtime first instead of in file order - Graham's
+// longest-processing-time rule. In the static plan, long applications placed
+// last finish last and set the makespan. Applies to the static plan and to
+// resume mode. Off by default (file order, the original algorithm).
+bool place_lpt = false;
+
+static vector<size_t> placement_order();
+set<int> early_started;   // placed this epoch ahead of their planned start
 // Step 9: fill instead of defer (resume mode only). When neither the ox-plow
 // sweep nor the original fallback finds room, the application used to wait an
 // epoch even with enough free cores on the chip - they were just not inside
@@ -1612,11 +1629,31 @@ void apply_resume_state()
 // Unlike pair_algorithm() this never calls free_mesh(): evicting running work
 // would corrupt in-flight transfers. An application that does not fit right
 // now is simply deferred to a later epoch, when more cores have been released.
+// Indices of apps in the order they are offered for placement.
+static vector<size_t> placement_order()
+{
+    vector<size_t> order(apps.size());
+    for (size_t i = 0; i < order.size(); i++)
+        order[i] = i;
+    if (place_lpt)
+        stable_sort(order.begin(), order.end(), [](size_t a, size_t b) {
+            int ra = apps[a].runtime, rb = apps[b].runtime;
+            map<int, int>::iterator x = resume_remaining.find(apps[a].id);
+            map<int, int>::iterator y = resume_remaining.find(apps[b].id);
+            if (x != resume_remaining.end() && x->second > 0) ra = x->second;
+            if (y != resume_remaining.end() && y->second > 0) rb = y->second;
+            return ra > rb;
+        });
+    return order;
+}
+
 void pair_algorithm_resume(double &algo_time)
 {
     int epoch_end = resume_start_cycle + resume_epoch_cycles;
-    for (size_t i = 0; i < apps.size(); i++)
+    vector<size_t> order = placement_order();
+    for (size_t k = 0; k < order.size(); k++)
     {
+        size_t i = order[k];
         if (mapped[i])
             continue;
 
@@ -1631,8 +1668,9 @@ void pair_algorithm_resume(double &algo_time)
             map<int, int>::iterator oit = resume_origin.find(apps[i].id);
             if (oit != resume_origin.end() && oit->second >= epoch_end)
             {
-                cout << "Waiting Application " << apps[i].id
-                     << " (starts at " << oit->second << ")" << endl;
+                if (!place_early)
+                    cout << "Waiting Application " << apps[i].id
+                         << " (starts at " << oit->second << ")" << endl;
                 continue;
             }
         }
@@ -1659,6 +1697,60 @@ void pair_algorithm_resume(double &algo_time)
             cout << ")" << endl;
         }
     }
+
+    // Early start: applications whose turn has not come yet, earliest planned
+    // start first. Runs after every due application above, so an early start
+    // never takes cores from an application whose turn has already come.
+    if (place_jit && place_early)
+    {
+        vector<pair<int, size_t>> queue;   // (planned start, index)
+        for (size_t i = 0; i < apps.size(); i++)
+        {
+            if (mapped[i])
+                continue;
+            map<int, int>::iterator oit = resume_origin.find(apps[i].id);
+            if (oit != resume_origin.end() && oit->second >= epoch_end)
+                queue.push_back({oit->second, i});
+        }
+        if (place_lpt)
+        {
+            // longest remaining runtime first; queue.first is reused as the key
+            for (size_t q = 0; q < queue.size(); q++)
+            {
+                map<int, int>::iterator rit = resume_remaining.find(apps[queue[q].second].id);
+                int r = (rit != resume_remaining.end() && rit->second > 0)
+                        ? rit->second : apps[queue[q].second].runtime;
+                queue[q].first = -r;
+            }
+            stable_sort(queue.begin(), queue.end(),
+                        [](const pair<int, size_t> &a, const pair<int, size_t> &b) { return a.first < b.first; });
+            for (size_t q = 0; q < queue.size(); q++)
+                queue[q].first = resume_origin[apps[queue[q].second].id];
+        }
+        else
+            sort(queue.begin(), queue.end());
+        for (size_t q = 0; q < queue.size(); q++)
+        {
+            size_t i = queue[q].second;
+            s = 0;
+            vector<pair<int, int>> pairs = make_pairs(apps[i]);
+            if (mapping_application(pairs, apps[i].id, apps[i], 0, algo_time))
+            {
+                mapped[i] = true;
+                resume_placed_epoch[apps[i].id] = resume_epoch_index;
+                early_started.insert(apps[i].id);
+                if (!last_fill_mode.empty())
+                    cout << "Fill-placed Application " << apps[i].id
+                         << " (" << last_fill_mode << ")" << endl;
+                cout << "Early-started Application " << apps[i].id
+                     << " (planned " << queue[q].first << ")" << endl;
+                cout << "Resume-mapped Application " << apps[i].id << endl;
+            }
+            else
+                cout << "Waiting Application " << apps[i].id
+                     << " (starts at " << queue[q].first << ")" << endl;
+        }
+    }
 }
 // ==========================================================================
 
@@ -1674,8 +1766,10 @@ void pair_algorithm(double& algo_time)
         }
 
         Thermal_block();
-        for (int i = 0; i < apps.size(); i++)
+        vector<size_t> order = placement_order();
+        for (size_t k = 0; k < order.size(); k++)
         {
+            size_t i = order[k];
             if (!mapped[i])
             {
                 int ans = starting_point_condition();
@@ -1868,6 +1962,10 @@ int main(int argc, char *argv[])
         place_heat_gate = atof(e);
     if (const char *e = getenv("MAPPER_FILL"))
         place_fill = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_EARLY"))
+        place_early = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_ORDER"))
+        place_lpt = !strcmp(e, "lpt");
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
@@ -1886,6 +1984,10 @@ int main(int argc, char *argv[])
             place_heat_gate = atof(argv[++a]);
         else if (!strcmp(argv[a], "--fill"))
             place_fill = true;
+        else if (!strcmp(argv[a], "--early"))
+            place_early = true;
+        else if (!strcmp(argv[a], "--lpt"))
+            place_lpt = true;
         else
         if (!strcmp(argv[a], "--resume") && a + 1 < argc)
         {
@@ -1913,12 +2015,15 @@ int main(int argc, char *argv[])
     // Fill changes only deferrals, which exist only between epochs; the
     // static path keeps evicting and retrying as before.
     place_fill = place_fill && resume_mode;
+    place_early = place_early && resume_mode && place_jit;
     bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
-                              && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill);
+                              && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill
+                              && !place_early && !place_lpt);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
-             << " jit=" << place_jit << " fill=" << place_fill << endl;
+             << " jit=" << place_jit << " fill=" << place_fill
+             << " early=" << place_early << " lpt=" << place_lpt << endl;
 
     graphsUpdating(argc, argv);
     compute_pir_scale();
@@ -1989,7 +2094,9 @@ int main(int argc, char *argv[])
                    << ", \"gamma\": " << place_gamma
                    << ", \"heat_gate\": " << place_heat_gate
                    << ", \"jit\": " << (place_jit ? 1 : 0)
-                   << ", \"fill\": " << (place_fill ? 1 : 0) << "},\n";
+                   << ", \"fill\": " << (place_fill ? 1 : 0)
+                   << ", \"early\": " << (place_early ? 1 : 0)
+                   << ", \"lpt\": " << (place_lpt ? 1 : 0) << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 
@@ -2093,7 +2200,8 @@ int main(int argc, char *argv[])
                                 {
                                     map<int, int>::iterator oit =
                                         resume_origin.find(apps[i].id);
-                                    if (oit != resume_origin.end() && oit->second > w_on)
+                                    if (oit != resume_origin.end() && oit->second > w_on
+                                        && !early_started.count(apps[i].id))
                                         w_on = oit->second;
                                 }
                                 else

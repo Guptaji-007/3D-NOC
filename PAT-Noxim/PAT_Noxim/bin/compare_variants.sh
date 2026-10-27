@@ -67,13 +67,38 @@ ledger = {int(a["id"]): int(a["runtime"]) for a in json.load(open("task_ledger_b
 sys.exit(0 if ledger == runtime else 1)
 PY
 }
-if [ "${REUSE_BASELINE:-0}" = 1 ] && baseline_matches; then
-    echo "==> baseline mapping: reusing traffic_baseline.txt (REUSE_BASELINE=1)"
-else
-    echo "==> baseline mapping (static table shared by every run)"
-    ( cd "$MAPDIR" && ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
-    cp "$MAPDIR/mapping/test_traffic.txt" traffic_baseline.txt
-    cp "$MAPDIR/mapping/task_ledger.json" task_ledger_baseline.json
+# STATIC_ORDER=lpt: the static plan offers applications longest runtime first
+# (Graham's rule) instead of in file order. The file-order plan is then also
+# made and simulated as an extra row, "static_fileorder", so every version can
+# be compared with both plans on the same seeds.
+STATIC_ORDER=${STATIC_ORDER:-file}
+plan_matches() {   # plan_matches <table> <ledger> <order>: same graph AND same order
+    [ -f "$1" ] && [ -f "$2" ] && [ "$(cat "$1.order" 2>/dev/null || echo file)" = "$3" ] \
+        && python3 - "$GRAPH" "$2" <<'PY'
+import json, re, sys
+runtime = {}
+for app, w in re.findall(r'<node\s+title="t(\d+)_\d+"\s+label="[^"(]*\((\d+)\)"', open(sys.argv[1]).read()):
+    runtime[int(app) + 1] = runtime.get(int(app) + 1, 0) + int(w)
+ledger = {int(a["id"]): int(a["runtime"]) for a in json.load(open(sys.argv[2]))["apps"]}
+sys.exit(0 if ledger == runtime else 1)
+PY
+}
+make_plan() {   # make_plan <order> <table> <ledger>
+    if [ "${REUSE_BASELINE:-0}" = 1 ] && plan_matches "$2" "$3" "$1"; then
+        echo "==> static plan ($1 order): reusing $2 (REUSE_BASELINE=1)"
+        return 0
+    fi
+    echo "==> static plan ($1 order)"
+    local env_order=""
+    [ "$1" = lpt ] && env_order="MAPPER_ORDER=lpt"
+    ( cd "$MAPDIR" && env $env_order ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
+    cp "$MAPDIR/mapping/test_traffic.txt" "$2"
+    cp "$MAPDIR/mapping/task_ledger.json" "$3"
+    echo "$1" > "$2.order"
+}
+make_plan "$STATIC_ORDER" traffic_baseline.txt task_ledger_baseline.json
+if [ "$STATIC_ORDER" != file ]; then
+    make_plan file traffic_fileorder.txt task_ledger_fileorder.json
 fi
 
 HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
@@ -151,6 +176,8 @@ for rep in $(seq 1 "$REPS"); do
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
     keep_temp "$OUT/static/seed_$SEED"
     python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    python3 paper_metrics.py --initial task_ledger_baseline.json \
+        --json "$OUT/static/seed_$SEED/paper.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
     if [ "$rep" -eq 1 ] && [ "${PLAIN_CHECK:-1}" = 1 ]; then
@@ -165,6 +192,21 @@ for rep in $(seq 1 "$REPS"); do
             echo "    WARNING: static in epoch mode differs from plain static:"
             diff <(echo "$A") <(echo "$B") | head -8
         fi
+    fi
+    if [ "$STATIC_ORDER" != file ]; then
+        echo "==> [seed $SEED] static_fileorder"
+        rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_fileorder/seed_$SEED"
+        fresh_temp
+        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+            -traffic table traffic_fileorder.txt \
+            -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
+            -traffic_epoch_generator keep_table_generator.py > "$OUT/static_fileorder/seed_$SEED.log" 2>&1
+        keep_temp "$OUT/static_fileorder/seed_$SEED"
+        python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_fileorder/seed_$SEED/hotspot.json" > /dev/null
+        python3 paper_metrics.py --initial task_ledger_fileorder.json \
+            --json "$OUT/static_fileorder/seed_$SEED/paper.json" > /dev/null
+        rm -f task_ledger.json
+        keep_full "$OUT/static_fileorder/seed_$SEED" traffic_fileorder.txt "$OUT/static_fileorder/seed_$SEED.log"
     fi
     fi   # RUN_STATIC
 
@@ -193,6 +235,10 @@ for rep in $(seq 1 "$REPS"); do
         LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)
         [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
+        # metrics of the two reference papers (TSV edges, node layer, waiting
+        # time, mapping time) from the placements this run actually used
+        python3 paper_metrics.py --initial task_ledger_baseline.json --epochs epoch_traffic \
+            --json "$OUT/$NAME/seed_$SEED/paper.json" > /dev/null
         python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
         keep_full "$OUT/$NAME/seed_$SEED" traffic_baseline.txt "$OUT/$NAME/seed_$SEED.log"
         echo "    $NAME: $(grep -c 'Reloaded traffic epoch' "$OUT/$NAME/seed_$SEED.log") reloads, " \

@@ -494,7 +494,8 @@ def mapper_events(log_text: str) -> dict[str, list[int]]:
     for key, pattern in (("placed", r"Resume-mapped Application (\d+)"),
                          ("deferred", r"Deferred Application (\d+)"),
                          ("waiting", r"Waiting Application (\d+)"),
-                         ("filled", r"Fill-placed Application (\d+)")):
+                         ("filled", r"Fill-placed Application (\d+)"),
+                         ("early", r"Early-started Application (\d+)")):
         events[key] = [int(m) for m in re.findall(pattern, log_text)]
     return events
 
@@ -860,6 +861,14 @@ def main() -> int:
         new_ledger_data = load_ledger(new_ledger)
         write_atomic(args.output, rows)
 
+        # Early start (MAPPER_EARLY): an application placed ahead of its
+        # planned start opens its rows at this boundary, so from now on that
+        # is its start. Recording it keeps charging, the resume file and the
+        # JIT rules consistent with what is actually injected.
+        for app_id in mapper_events(mapper_log)["early"]:
+            if origin.get(app_id, start) > start:
+                origin[app_id] = start
+
         # Charge only what the NEW table actually contains: an application the
         # mapper deferred, or chose to leave for a later epoch, injects nothing.
         apps_live = {int(a["id"]) for a in new_ledger_data["apps"]}
@@ -875,6 +884,12 @@ def main() -> int:
             ledger_text, encoding="utf-8")
 
         events = mapper_events(mapper_log)
+        # time spent inside the mapping algorithm this epoch, as the mapper
+        # reports it (PAIR's "Running time"); summed by paper_metrics.py
+        report = args.mapper.resolve().parent / "mapping" / "pair_algorithm_report_values.txt"
+        m = re.search(r"Running time:\s*([\d.eE+-]+)",
+                      report.read_text(errors="replace")) if report.is_file() else None
+        events["mapper_seconds"] = float(m.group(1)) if m else None
         append_arming_log(arming_log, {
             "epoch": epoch_index, "start": start, "end": end,
             "outcome": "generated",

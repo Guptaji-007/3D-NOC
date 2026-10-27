@@ -150,7 +150,7 @@ def check_v1(a: Audit, root: Path) -> None:
             r = read_log(log)
             if not r["completed"]:
                 bad.append(f"{vdir.name}/{log.name}: Noxim did not finish")
-            if vdir.name != "static" and r["reloads"] == 0:
+            if not vdir.name.startswith("static") and r["reloads"] == 0:
                 bad.append(f"{vdir.name}/{log.name}: 0 reloads - the run never re-mapped")
     a.result("V1", not bad and n > 0,
              f"every run finished and every dynamic run re-mapped ({n} runs)", "\n".join(bad))
@@ -484,7 +484,7 @@ def check_v7(a: Audit, runs) -> None:
     bad, n = [], 0
     for name, seed, d in runs:
         for label, script in suites:
-            if name == "static" and label == "stage 5":
+            if name.startswith("static") and label == "stage 5":
                 continue          # no generated tables in a static run
             r = subprocess.run([sys.executable, str(HERE / script), "--bin-dir", str(d)],
                                capture_output=True, text=True)

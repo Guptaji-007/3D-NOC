@@ -48,6 +48,11 @@ METRICS = [
     ("steady peak (C)", "steady peak"),
     ("steady avg (C)", "steady avg"),
     ("placements", "placed live"),
+    ("TSV edges", "TSV edges"),
+    ("node layer", "node layer"),
+    ("wait mean (cyc)", "wait mean"),
+    ("wait max (cyc)", "wait max"),
+    ("map time (s)", "map time s"),
     ("wall s", "wall s"),
 ]
 
@@ -77,6 +82,14 @@ def extras(log: Path) -> dict:
             out["peak temp (C)"] = max(float(r[1]) for r in rows)
             out["avg temp (C)"] = sum(float(r[2]) for r in rows) / len(rows)
             out["hot reports"] = float(sum(1 for r in rows if float(r[1]) > 98.0))
+    paper = run / "paper.json"
+    if paper.is_file():
+        pm = json.loads(paper.read_text())
+        for key, name in (("edges_on_tsv", "TSV edges"), ("avg_node_layer", "node layer"),
+                          ("wait_mean", "wait mean (cyc)"), ("wait_max", "wait max (cyc)"),
+                          ("mapper_seconds", "map time (s)")):
+            if isinstance(pm.get(key), (int, float)):
+                out[name] = float(pm[key])
     rt = run / "router_temp.txt"
     if rt.is_file():
         st = steady_temps(rt)
@@ -154,6 +167,7 @@ def paired_delta(a: dict, b: dict, key: str):
 # shown as differences in their own unit: a percentage of a Celsius
 # temperature, or of a count that is often 0, would mean nothing
 ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
+            "TSV edges": "", "node layer": "",
             "steady peak (C)": " C", "steady avg (C)": " C"}
 
 
@@ -221,6 +235,12 @@ SIMPLE = [
     ("peak region power", "peak region power"),
     ("peak hotspot ratio", "peak hotspot ratio"),
     ("placements", "apps placed live"),
+    ("peak temp (C)", "peak temp (C)"),
+    ("wait mean (cyc)", "wait mean (cyc)"),
+    ("wait max (cyc)", "wait max (cyc)"),
+    ("TSV edges", "TSV edges"),
+    ("node layer", "node layer"),
+    ("map time (s)", "map time (s)"),
 ]
 
 
@@ -238,9 +258,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
     for key, label in SIMPLE:
         print(f"{label:<20}{_mean(static, key):>12}{_mean(dyn, key):>12}"
               f"{_mean(heat, key):>12}"
-              f"{fmt(paired(static, dyn, key)):>17}"
-              f"{fmt(paired(static, heat, key)):>17}"
-              f"{fmt(paired(dyn, heat, key)):>15}")
+              f"{cell(static, dyn, key):>17}"
+              f"{cell(static, heat, key):>17}"
+              f"{cell(dyn, heat, key):>15}")
     print("\nDYNAMIC  = epoch regeneration, apps keep their static placement")
     print("DYN+HEAT = dynamic + just-in-time placement + heat term (beta = 1)")
     print("makespan = cycle the last flit arrived. If DYN+HEAT's latency gain comes with a")
@@ -349,7 +369,9 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
            ("peak tile power", "tile P"), ("total energy (J)", "energy"),
            ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
-           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg")]
+           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg"),
+           ("wait mean (cyc)", "wait mean"), ("TSV edges", "TSV edges"),
+           ("node layer", "node layer")]
 
 
 def print_compact(static: dict, data: dict, reference: str) -> int:
