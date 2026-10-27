@@ -388,6 +388,7 @@ def table_from_logs(root: Path) -> dict:
                     for block in re.findall(r"XY\d+ = \[\n(.*?)\n\]", text[at:], re.S):
                         for row in block.split("\n")[:8]:     # 8 rows of 16, then pads
                             vals += [float(v) for v in row.split("\t")[:16]]
+                    vals = [v for v in vals if v == v and abs(v) != float("inf")]
                     if vals:
                         m["steady peak"] = max(vals)
                         m["steady avg"] = sum(vals) / len(vals)

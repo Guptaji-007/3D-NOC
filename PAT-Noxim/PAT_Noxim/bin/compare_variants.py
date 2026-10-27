@@ -92,7 +92,9 @@ def extras(log: Path) -> dict:
                 out[name] = float(pm[key])
     rt = run / "router_temp.txt"
     if rt.is_file():
-        st = steady_temps(rt)
+        # runs shorter than one thermal period (10,000 cycles) make Noxim
+        # divide by zero here and print nan: no steady-state value exists
+        st = [t for t in steady_temps(rt) if t == t and abs(t) != float("inf")]
         if st:
             out["steady peak (C)"] = max(st)
             out["steady avg (C)"] = sum(st) / len(st)
