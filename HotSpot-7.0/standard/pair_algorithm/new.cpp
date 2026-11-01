@@ -79,6 +79,13 @@ double place_gamma = 0.0;
 // above this fraction of the hottest tile are not offered for placement - the
 // live counterpart of the static path's TEMP_THRESHOLD block. 0 = off.
 double place_heat_gate = 0.0;
+// Gate fallback (MAPPER_GATE_FALLBACK=1 / --gate-fallback): the gate becomes a
+// preference instead of a ban. An application whose turn has come but that
+// does not fit on the cores the gate leaves is retried in the same epoch with
+// the gated cores offered again (the heat term still prefers the cooler
+// ones), instead of waiting for the next epoch boundary. Early starts stay
+// gated. Off by default.
+bool place_gate_fallback = false;
 // Early start (resume mode with JIT): once every application whose turn has
 // come is placed, applications whose planned start is still in the future
 // are placed now if a region is free, in order of planned start, and start at
@@ -1564,6 +1571,8 @@ bool load_resume(const char *path)
     return true;
 }
 
+vector<Core *> gated_cores;   // cores the heat gate blocked this epoch
+
 // Rebuild the mesh occupancy that the runtime actually observed.
 void apply_resume_state()
 {
@@ -1585,7 +1594,10 @@ void apply_resume_state()
             // hottest. Only free-core selection checks isnotBlocked, so
             // running applications are unaffected.
             if (place_heat_gate > 0.0 && h->second >= place_heat_gate)
+            {
                 mesh[x][y][z].isnotBlocked = 0;
+                gated_cores.push_back(&mesh[x][y][z]);
+            }
         }
     }
     for (map<int, double>::iterator c = resume_congestion.begin(); c != resume_congestion.end(); ++c)
@@ -1719,7 +1731,21 @@ void pair_algorithm_resume(double &algo_time)
 
         s = 0;
         vector<pair<int, int>> pairs = make_pairs(apps[i]);
-        if (mapping_application(pairs, apps[i].id, apps[i], 0, algo_time))
+        bool placed = mapping_application(pairs, apps[i].id, apps[i], 0, algo_time);
+        if (!placed && place_gate_fallback && !gated_cores.empty())
+        {
+            // In resume mode isnotBlocked is set only by the gate
+            // (Thermal_block() runs only in the static plan).
+            for (size_t c = 0; c < gated_cores.size(); c++)
+                gated_cores[c]->isnotBlocked = 1;
+            s = 0;
+            placed = mapping_application(pairs, apps[i].id, apps[i], 0, algo_time);
+            for (size_t c = 0; c < gated_cores.size(); c++)
+                gated_cores[c]->isnotBlocked = 0;
+            if (placed)
+                cout << "Gate-fallback Application " << apps[i].id << endl;
+        }
+        if (placed)
         {
             mapped[i] = true;
             resume_placed_epoch[apps[i].id] = resume_epoch_index;
@@ -2014,6 +2040,8 @@ int main(int argc, char *argv[])
         place_fill = atoi(e) != 0;
     if (const char *e = getenv("MAPPER_EARLY"))
         place_early = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_GATE_FALLBACK"))
+        place_gate_fallback = atoi(e) != 0;
     if (const char *e = getenv("MAPPER_ORDER"))
         place_lpt = !strcmp(e, "lpt");
     if (const char *e = getenv("MAPPER_ARRIVALS"))
@@ -2055,6 +2083,8 @@ int main(int argc, char *argv[])
             place_fill = true;
         else if (!strcmp(argv[a], "--early"))
             place_early = true;
+        else if (!strcmp(argv[a], "--gate-fallback"))
+            place_gate_fallback = true;
         else if (!strcmp(argv[a], "--lpt"))
             place_lpt = true;
         else
@@ -2085,14 +2115,16 @@ int main(int argc, char *argv[])
     // static path keeps evicting and retrying as before.
     place_fill = place_fill && resume_mode;
     place_early = place_early && resume_mode && place_jit;
+    place_gate_fallback = place_gate_fallback && resume_mode && place_heat_gate > 0.0;
     bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
                               && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill
-                              && !place_early && !place_lpt);
+                              && !place_early && !place_lpt && !place_gate_fallback);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
              << " jit=" << place_jit << " fill=" << place_fill
-             << " early=" << place_early << " lpt=" << place_lpt << endl;
+             << " early=" << place_early << " lpt=" << place_lpt
+             << " gate_fallback=" << place_gate_fallback << endl;
     if (!arrival_cycle.empty())
         cerr << "arrivals: " << arrival_cycle.size() << " applications from "
              << getenv("MAPPER_ARRIVALS") << endl;
@@ -2168,7 +2200,8 @@ int main(int argc, char *argv[])
                    << ", \"jit\": " << (place_jit ? 1 : 0)
                    << ", \"fill\": " << (place_fill ? 1 : 0)
                    << ", \"early\": " << (place_early ? 1 : 0)
-                   << ", \"lpt\": " << (place_lpt ? 1 : 0) << "},\n";
+                   << ", \"lpt\": " << (place_lpt ? 1 : 0)
+                   << ", \"gate_fallback\": " << (place_gate_fallback ? 1 : 0) << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 

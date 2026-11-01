@@ -16,7 +16,7 @@ Beyond Noxim's own report it adds, per dynamic variant:
   hotspot       hottest tile's dynamic energy / mean tile energy over the run,
                 from the last runtime state (needs the router export in Noxim);
                 lower = activity spread more evenly = fewer thermal hot spots
-  placements / deferrals / fills / waits   from the generator's arming log
+  placements / deferrals / fills / waits / gate fallbacks   from the generator's arming log
 """
 from __future__ import annotations
 
@@ -105,6 +105,7 @@ def extras(log: Path) -> dict:
         out["deferrals"] = sum(len(r.get("deferred", [])) for r in recs)
         out["waits"] = sum(len(r.get("waiting", [])) for r in recs)
         out["fills"] = sum(len(r.get("filled", [])) for r in recs)
+        out["gate fallbacks"] = sum(len(r.get("gate_fallback", [])) for r in recs)
     return out
 
 
@@ -352,7 +353,7 @@ def main() -> int:
             for n in names))
 
     print(f"\n{'loop activity (mean per run)':<30}")
-    for key in ("placements", "deferrals", "fills", "waits"):
+    for key in ("placements", "deferrals", "fills", "waits", "gate fallbacks"):
         print(f"{key:<14}" + "".join(f"{_mean(data[n], key):>{width * 2}}" for n in names))
 
     print(f"\n  * = real effect: {_rule(seeds)}"

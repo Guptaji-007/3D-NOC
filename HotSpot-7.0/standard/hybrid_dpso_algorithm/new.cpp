@@ -90,9 +90,6 @@ double avg_node_layer = 0;
 double thermal_overhead_time = 0;
 
 ofstream testTraffic("./mapping/test_traffic.txt", std::ios::out | std::ios::trunc);
-// the application id of each row of test_traffic.txt, line for line, so a run
-// can be analysed per application (waiting time, arrival check)
-ofstream testTrafficApps("./mapping/test_traffic_apps.txt", std::ios::out | std::ios::trunc);
 ofstream reportValues("./mapping/hybrid_dpso_report_values.txt", std::ios::out | std::ios::trunc);
 ofstream mapFile("./mapping/mapFile.txt");
 
@@ -839,80 +836,21 @@ double calc_runtime(Application app)
     }
     return time;
 }
-// Arrival times (MAPPER_ARRIVALS=<file>, one "<app id> <cycle>" per line;
-// app id = graph tN + 1, as used here). An application is not mapped before
-// its arrival, and the clock moves to the next arrival as well as to the next
-// completion. Unset: every application arrives at cycle 0 and the algorithm
-// is unchanged.
-map<int, int> arrival_cycle;
-static int arrival_of(int app_id)
-{
-    map<int, int>::iterator it = arrival_cycle.find(app_id);
-    return it == arrival_cycle.end() ? 0 : it->second;
-}
-static void load_arrivals()
-{
-    const char *e = getenv("MAPPER_ARRIVALS");
-    if (!e || !*e)
-        return;
-    ifstream fa(e);
-    if (!fa.is_open())
-    {
-        cerr << "MAPPER_ARRIVALS: cannot open " << e << endl;
-        exit(1);
-    }
-    string line;
-    while (getline(fa, line))
-    {
-        istringstream ss(line);
-        int id, cycle;
-        if (line.empty() || line[0] == '#' || !(ss >> id >> cycle))
-            continue;
-        arrival_cycle[id] = cycle;
-    }
-    cerr << "arrivals: " << arrival_cycle.size() << " applications from " << e << endl;
-}
-
-// The next event when arrival times are set: the earliest arrival of an
-// application not yet mapped, or the earliest completion, whichever comes
-// first (a completion at the same cycle is processed first).
-static void advance_time()
-{
-    int next_arrival = INT_MAX, next_death = INT_MAX;
-    for (int i = 0; i < apps.size(); i++)
-        if (!mapped[i] && arrival_of(apps[i].id) > total_sim_time)
-            next_arrival = min(next_arrival, arrival_of(apps[i].id));
-    for (int i = 0; i < Gh; i++)
-        for (int j = 0; j < Gl; j++)
-            for (int k = 0; k < Gw; k++)
-                if (mesh[k][j][i].task_no != "")
-                    next_death = min(next_death, mesh[k][j][i].time_of_death);
-    if (next_arrival < next_death)
-        total_sim_time = next_arrival;
-    else
-        free_mesh();
-}
-
 // --- REPLACEMENT FOR pair_algorithm ---
 void pair_algorithm()
 {
     int cnt = 0;
-    bool first_round = true;
     cout << apps.size() << " apps\n";
 
     // Iterate through all applications
     while (cnt < apps.size())
     {
         // 0. Update Thermal State (User's existing function)
-        if (arrival_cycle.empty())
-            free_mesh(); // Clear dead tasks
-        else if (!first_round)
-            advance_time();
-        first_round = false;
+        free_mesh(); // Clear dead tasks
         Thermal_block();
         for (int i = 0; i < apps.size(); i++)
         {
-            if (!mapped[i] && arrival_of(apps[i].id) <= total_sim_time)
+            if (!mapped[i])
             {
                 // 1. ALGORITHM 1: Region Division
                 // We need as many nodes as there are tasks in the app
@@ -1109,7 +1047,6 @@ int main(int argc, char *argv[])
     // 1. Parsing & Initialization
     // Parses the XML to create 'apps'. Keep strict.
     graphsUpdating(argc, argv);
-    load_arrivals();
 
     // Sets up x,y,z coordinates in the mesh objects. Essential.
     initiate();
@@ -1184,7 +1121,6 @@ int main(int argc, char *argv[])
                         {
                             if (abs(list1[k][1] - list2[l][1]) == Gw * Gl)
                                 edges_on_tsv++;
-                            testTrafficApps << apps[i].id << endl;
                             testTraffic << list1[k][1] << " "
                                         << list2[l][1] << " "
                                         << PIR * apps[i].communicationVolume[j] << " "

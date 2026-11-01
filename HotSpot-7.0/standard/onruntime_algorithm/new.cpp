@@ -21,9 +21,6 @@ double edges_on_tsv = 0;
 double avg_node_layer = 0;
 
 ofstream testTraffic("./mapping/test_traffic.txt", std::ios::out | std::ios::trunc);
-// the application id of each row of test_traffic.txt, line for line, so a run
-// can be analysed per application (waiting time, arrival check)
-ofstream testTrafficApps("./mapping/test_traffic_apps.txt", std::ios::out | std::ios::trunc);
 ofstream reportValues("./mapping/onruntime_report_values.txt", std::ios::out | std::ios::trunc);
 
 struct Application
@@ -839,46 +836,11 @@ int graphsUpdating(int argc, char *argv[])
     return 1;
 }
 
-// Arrival times (MAPPER_ARRIVALS=<file>, one "<app id> <cycle>" per line;
-// app id = graph tN + 1, as used here). An application is not selected for
-// placement before its arrival, and when nothing can be placed the clock moves
-// to the next arrival if that comes before the next completion. Unset: every
-// application arrives at cycle 0 and the algorithm is unchanged.
-map<int, int> arrival_cycle;
-static int arrival_of(int app_id)
-{
-    map<int, int>::iterator it = arrival_cycle.find(app_id);
-    return it == arrival_cycle.end() ? 0 : it->second;
-}
-static void load_arrivals()
-{
-    const char *e = getenv("MAPPER_ARRIVALS");
-    if (!e || !*e)
-        return;
-    ifstream fa(e);
-    if (!fa.is_open())
-    {
-        cerr << "MAPPER_ARRIVALS: cannot open " << e << endl;
-        exit(1);
-    }
-    string line;
-    while (getline(fa, line))
-    {
-        istringstream ss(line);
-        int id, cycle;
-        if (line.empty() || line[0] == '#' || !(ss >> id >> cycle))
-            continue;
-        arrival_cycle[id] = cycle;
-    }
-    cerr << "arrivals: " << arrival_cycle.size() << " applications from " << e << endl;
-}
-
 // --- MAIN ---
 
 int main(int argc, char *argv[])
 {
     graphsUpdating(argc, argv);
-    load_arrivals();
     for (int i = 0; i < Gh; i++)
         for (int j = 0; j < Gw; j++)
             for (int k = 0; k < Gl; k++)
@@ -917,8 +879,7 @@ int main(int argc, char *argv[])
         int sz = 0;
         for (int i = 0; i < tapps.size(); i++)
         {
-            if (!tapps[i].placed && arrival_of(tapps[i].id) <= total_sim_time
-                && sz + tapps[i].tasks.size() < avaliablecores)
+            if (!tapps[i].placed && sz + tapps[i].tasks.size() < avaliablecores)
             {
                 sz += tapps[i].tasks.size();
                 apps.push_back(&tapps[i]);
@@ -1017,20 +978,6 @@ int main(int argc, char *argv[])
                                 // minRT = app_rminRT = NoC[x][y][z].timeofdeath; // Correct: Use timeofdeath, not runtime durationuntimes[minRT_applicaiton_id]; // Check this index access (1-based vs 0-based)
                             }
                         }
-
-            // with arrival times: the next arrival, if it comes first (or
-            // nothing is running), is the next event - no completion yet
-            int next_arrival = INT_MAX;
-            for (int i = 0; i < tapps.size(); i++)
-                if (!tapps[i].placed && arrival_of(tapps[i].id) > total_sim_time)
-                    next_arrival = min(next_arrival, arrival_of(tapps[i].id));
-            if (next_arrival != INT_MAX && (minRT_applicaiton_id == -1 || next_arrival < minRT))
-            {
-                total_sim_time = next_arrival;
-                removed_app_death_time = total_sim_time;
-                mnt++;
-                continue;
-            }
 
             if (minRT_applicaiton_id == -1)
                 break; // Gridlock or done
@@ -1145,7 +1092,6 @@ int main(int argc, char *argv[])
 
                         if (vec_first[k][2] != vec_first[k][3])
                         {
-                            testTrafficApps << tapps[i].id << endl;
                             testTraffic << vec_first[k][1] << " "
                                         << vec_second[l][1] << " "
                                         << PIR * tapps[i].commVolume[j] << " "

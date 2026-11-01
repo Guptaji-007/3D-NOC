@@ -3,17 +3,13 @@
 
     python3 paper_metrics.py --initial task_ledger.json [--epochs epoch_traffic/]
                              [--arrivals arrivals.json] [--json out.json]
-    python3 paper_metrics.py --report <mapper>_report_values.txt
-                             [--table traffic.txt --apps traffic.apps]
-                             [--arrivals arrivals.txt] [--json out.json]
+    python3 paper_metrics.py --report <mapper>_report_values.txt [--json out.json]
 
 The second form is for the baseline mappers (Onruntime, Hybrid DPSO), which
 write no ledger: TSV edges, node layer and mapping time are taken from the
-report they print, which uses the same definitions as PAIR's. Waiting time
-needs per-application start times: with --table and --apps (the application
-id of each table row, line for line, which both baselines write as
-mapping/test_traffic_apps.txt) an application's start is its first row's
-window_on.
+report they print, which uses the same definitions as PAIR's. They are the
+published algorithms, unmodified: no arrival times and no per-application
+start times, so no waiting time.
 
 PAIR paper (same definitions as pair_algorithm/new.cpp's report):
   edges_on_tsv    fraction of all application edges whose two tasks are on
@@ -93,8 +89,6 @@ def main() -> int:
     ap.add_argument("--initial", type=Path)
     ap.add_argument("--report", type=Path,
                     help="a mapper's *_report_values.txt (baseline mappers)")
-    ap.add_argument("--table", type=Path, help="with --report: the plan's traffic table")
-    ap.add_argument("--apps", type=Path, help="with --report: app id of each table row")
     ap.add_argument("--epochs", type=Path)
     ap.add_argument("--arrivals", type=Path)
     ap.add_argument("--json", type=Path)
@@ -107,17 +101,6 @@ def main() -> int:
                "avg_node_layer": grab(r"Avg node layer:\s*([\d.eE+-]+)"),
                "wait_mean": None, "wait_max": None,
                "mapper_seconds": grab(r"Running time:\s*([\d.eE+-]+)")}
-        if args.table and args.apps and args.table.is_file() and args.apps.is_file():
-            rows = [l.split() for l in args.table.read_text().splitlines()
-                    if l.strip() and not l.startswith("%")]
-            ids = [int(l) for l in args.apps.read_text().split()]
-            if len(rows) != len(ids):
-                raise SystemExit(f"{args.apps}: {len(ids)} ids for {len(rows)} rows of {args.table}")
-            starts: dict[int, int] = {}
-            for r, app in zip(rows, ids):
-                starts[app] = min(starts.get(app, int(r[4])), int(r[4]))
-            out.update(wait_stats(starts, read_arrivals(args.arrivals)))
-            out["apps_started"] = len(starts)
         if args.json:
             args.json.write_text(json.dumps(out, indent=2))
         for k, v in out.items():

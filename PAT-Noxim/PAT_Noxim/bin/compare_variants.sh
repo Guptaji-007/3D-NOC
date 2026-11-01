@@ -32,9 +32,11 @@ GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph3.xml}
 GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
 REPS=${4:-5}
 # ARRIVALS=<file> (applications/make_arrivals.py): when each application is
-# launched. Every mapper - the static plans and the run-time mapper inside the
-# loop - reads it from MAPPER_ARRIVALS (exported after the MAPPER_* reset
-# below), so no application starts before it arrives. Unset: all at cycle 0.
+# launched. PAIR's static plans and the run-time mapper inside the loop read
+# it from MAPPER_ARRIVALS (exported after the MAPPER_* reset below), so no
+# application starts before it arrives. Unset: all at cycle 0. The baseline
+# mappers (EXTRA_STATIC) are the published algorithms, unmodified, and know
+# nothing of arrivals, so the two cannot be combined.
 ARRIVALS=${ARRIVALS:-}
 arr_sum=none
 if [ -n "$ARRIVALS" ]; then
@@ -43,6 +45,11 @@ if [ -n "$ARRIVALS" ]; then
     arr_sum=$(cksum < "$ARRIVALS" | awk '{print $1}')
 fi
 ARR_OPT=${ARRIVALS:+--arrivals $ARRIVALS}
+if [ -n "$ARRIVALS" ] && [ -n "${EXTRA_STATIC:-}" ]; then
+    echo "ARRIVALS and EXTRA_STATIC cannot be combined: the baseline mappers do not"
+    echo "read arrival times, so their plans would start applications before they arrive"
+    exit 1
+fi
 
 read -r -d '' DEFAULT_VARIANTS <<VAR
 dynamic       $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
@@ -134,12 +141,8 @@ for spec in $EXTRA_STATIC; do
     fi
     echo "==> static plan ($name)"
     mkdir -p "$alg/mapping"
-    rm -f "$alg/mapping/test_traffic_apps.txt"
     ( cd "$alg" && ./new_program "$GRAPH" > /dev/null 2>&1 ) || { echo "$name mapper failed"; exit 1; }
     cp "$alg/mapping/test_traffic.txt" "traffic_$name.txt"
-    # which application each row belongs to (waiting time, arrival check)
-    cp "$alg/mapping/test_traffic_apps.txt" "traffic_$name.apps" 2>/dev/null \
-        || rm -f "traffic_$name.apps"
     cp "$(ls "$alg"/mapping/*report_values.txt | head -1)" "report_$name.txt"
     echo "$graph_sum $arr_sum" > "traffic_$name.txt.graph"
 done
@@ -270,9 +273,7 @@ for rep in $(seq 1 "$REPS"); do
             -traffic_epoch_generator keep_table_generator.py > "$OUT/static_$name/seed_$SEED.log" 2>&1
         keep_temp "$OUT/static_$name/seed_$SEED"
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
-        apps_opt=""
-        [ -f "traffic_$name.apps" ] && apps_opt="--table traffic_$name.txt --apps traffic_$name.apps"
-        python3 paper_metrics.py --report "report_$name.txt" $apps_opt $ARR_OPT \
+        python3 paper_metrics.py --report "report_$name.txt" \
             --json "$OUT/static_$name/seed_$SEED/paper.json" > /dev/null
         rm -f task_ledger.json
     done
