@@ -204,18 +204,34 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                     if err > worst[tag]:
                         worst[tag], where[tag] = err, f"{name}/{seed} epoch {n} node {node}"
         # precision of the exported counters (printed to 6 significant digits):
-        # worst error that rounding can put into one tile's epoch delta,
-        # relative to the epoch's hottest tile - the scale the mapper's heat
-        # (0..1 of the hottest) and the gate are on. Relative to the tile's
-        # own delta it is meaningless for a nearly idle tile late in a long
-        # run (large total, tiny delta), whose heat is ~0 either way.
-        for p, q in zip(states, states[1:]):
-            e0, e1 = energies(p, "heat"), energies(q, "heat")
-            deltas = {node: v - e0.get(node, 0.0) for node, v in e1.items()}
-            top = max(deltas.values(), default=0.0)
-            if top > 0:
-                prec = max(prec, max(0.5e-5 * (abs(v) + abs(e0.get(node, 0.0)))
-                                     for node, v in e1.items()) / top)
+        # carry the worst-case rounding of every counter through the same
+        # pipeline as ema_series (delta, smoothing, / hottest), at the epochs
+        # the mapper was called, giving the largest error rounding can put
+        # into a heat value the mapper received (0..1 scale, the gate's).
+        # Measuring it against a single epoch's delta instead overstates it
+        # for quiet epochs late in a long run, which smoothing damps.
+        used = {n for n, p in resumes.items() if resume_values(p, "H")}
+        ema, rerr, prev = {}, {}, None
+        for st in states:
+            now = energies(st, "heat")
+            if not now:
+                continue
+            before = energies(prev, "heat") if prev else {}
+            if st["_n"] in used:
+                new_v, new_e = {}, {}
+                for node, v in now.items():
+                    b = before.get(node, 0.0)
+                    delta = max(0.0, v - b)
+                    d_err = 0.5e-5 * (abs(v) + abs(b))
+                    new_v[node] = smoothing * delta + (1 - smoothing) * ema.get(node, delta)
+                    new_e[node] = smoothing * d_err + (1 - smoothing) * rerr.get(node, d_err)
+                ema, rerr = new_v, new_e
+                top_node = max(ema, key=ema.get) if ema else None
+                top = ema.get(top_node, 0.0)
+                if top > 0:
+                    prec = max(prec, max((e + rerr[top_node] * ema[n] / top) / top
+                                         for n, e in rerr.items()))
+            prev = st
     for tag, label in (("H", "heat"), ("C", "congestion")):
         if count[tag] == 0:
             a.result(f"V2{tag}", None, f"no {label} values to check (no new-generator run kept)")
@@ -228,8 +244,8 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                      if worst[tag] > 1e-5 else "")
     if prec:
         a.result("V2p", None if prec < 0.01 else False,
-                 f"counter precision: rounding in the state files can move a tile's "
-                 f"epoch energy by at most {prec * 100:.3f} % of the hottest tile's")
+                 f"counter precision: rounding in the state files can move a heat value "
+                 f"the mapper received (0..1) by at most {prec:.4f}")
 
 
 def check_v3(a: Audit, runs) -> None:
