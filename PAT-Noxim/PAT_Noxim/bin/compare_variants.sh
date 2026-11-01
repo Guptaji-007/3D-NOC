@@ -61,6 +61,13 @@ for d in "$BASE"/systemc-3.0.1/lib-*; do
     [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"
 done
 cd "$BIN" || exit 1
+# Two comparisons must never run at once: they share the working files here
+# (epoch_traffic/, traffic_*.txt, task_ledger*.json) and would overwrite each
+# other's runs. The lock is held until this script exits.
+if command -v flock > /dev/null; then
+    exec 9> .compare_variants.lock
+    flock -n 9 || { echo "another compare_variants.sh is already running in $BIN - wait for it to finish"; exit 1; }
+fi
 # only the variant lines may set objective options
 for v in $(compgen -e | grep '^MAPPER_'); do unset "$v"; done
 [ -n "$ARRIVALS" ] && export MAPPER_ARRIVALS=$ARRIVALS

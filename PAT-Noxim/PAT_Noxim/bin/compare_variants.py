@@ -64,8 +64,14 @@ def extras(log: Path) -> dict:
         out["wall s"] = float(m.group(1))
     run = log.with_suffix("")          # seed_N.log -> seed_N/
     last = run / "last_state.json"
-    if last.is_file():
-        routers = json.loads(last.read_text()).get("routers") or []
+    try:
+        state = json.loads(last.read_text()) if last.is_file() else {}
+    except json.JSONDecodeError:
+        # empty or cut short: the run was killed, or is still being copied
+        print(f"warning: {last} is not valid JSON, hotspot skipped", file=sys.stderr)
+        state = {}
+    if state:
+        routers = state.get("routers") or []
         e = [float(r["router_dyn"]) + float(r["core_dyn"]) for r in routers]
         if e and sum(e) > 0:
             out["hotspot"] = max(e) / (sum(e) / len(e))

@@ -31,3 +31,4 @@ PAT-Noxim/PAT_Noxim/bin/traffic_*.apps
 HotSpot-7.0/standard/*_algorithm/mapping/test_traffic_apps.txt
 # made by hpc/run_arrivals.slurm (reproducible: make_arrivals.py, seed 1)
 HotSpot-7.0/standard/applications/*_arrivals_l*.txt
+PAT-Noxim/PAT_Noxim/bin/.compare_variants.lock
