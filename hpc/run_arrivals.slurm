@@ -11,7 +11,8 @@
 #
 # Step 3: applications ARRIVE over time instead of all waiting at cycle 0, so
 # no mapper can plan for applications that have not arrived yet. PAIR rows
-# only: static (file order and longest-first), previous dynamic, gate,
+# only: static (file order and longest-first), previous dynamic, heat_lpt
+# (gate_lpt without the gate: the control for the gate's waiting cost), gate,
 # gate_lpt and gate_lpt_fb (gate_lpt whose heat gate falls back instead of
 # deferring: MAPPER_GATE_FALLBACK). All read the same arrival times
 # (MAPPER_ARRIVALS). Onruntime and Hybrid DPSO are compared only without
