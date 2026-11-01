@@ -204,13 +204,18 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                     if err > worst[tag]:
                         worst[tag], where[tag] = err, f"{name}/{seed} epoch {n} node {node}"
         # precision of the exported counters (printed to 6 significant digits):
-        # worst relative error that rounding can put into one epoch's delta
+        # worst error that rounding can put into one tile's epoch delta,
+        # relative to the epoch's hottest tile - the scale the mapper's heat
+        # (0..1 of the hottest) and the gate are on. Relative to the tile's
+        # own delta it is meaningless for a nearly idle tile late in a long
+        # run (large total, tiny delta), whose heat is ~0 either way.
         for p, q in zip(states, states[1:]):
             e0, e1 = energies(p, "heat"), energies(q, "heat")
-            for node, v in e1.items():
-                delta = v - e0.get(node, 0.0)
-                if delta > 0 and v > 0:
-                    prec = max(prec, 0.5e-5 * v / delta)
+            deltas = {node: v - e0.get(node, 0.0) for node, v in e1.items()}
+            top = max(deltas.values(), default=0.0)
+            if top > 0:
+                prec = max(prec, max(0.5e-5 * (abs(v) + abs(e0.get(node, 0.0)))
+                                     for node, v in e1.items()) / top)
     for tag, label in (("H", "heat"), ("C", "congestion")):
         if count[tag] == 0:
             a.result(f"V2{tag}", None, f"no {label} values to check (no new-generator run kept)")
@@ -223,8 +228,8 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                      if worst[tag] > 1e-5 else "")
     if prec:
         a.result("V2p", None if prec < 0.01 else False,
-                 f"counter precision: rounding in the state files can move one epoch's "
-                 f"energy by at most {prec * 100:.3f} %")
+                 f"counter precision: rounding in the state files can move a tile's "
+                 f"epoch energy by at most {prec * 100:.3f} % of the hottest tile's")
 
 
 def check_v3(a: Audit, runs) -> None:
