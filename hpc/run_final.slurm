@@ -33,6 +33,21 @@ cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_final.slurm"; exit 1; }
 ROOT=$PWD
 
+# Only one job may use this checkout at a time: every comparison shares the
+# working files in PAT_Noxim/bin (epoch_traffic/, traffic_*.txt, ...), and two
+# at once corrupt each other's runs. flock in compare_variants.sh does not
+# reach across compute nodes, so ask Slurm: if an older job from this
+# checkout is running, this one stops (the older one keeps going).
+if [ -n "${SLURM_JOB_ID:-}" ] && command -v squeue > /dev/null; then
+    others=$(squeue -h -u "$USER" -t RUNNING -o "%i %Z" | awk -v me="$SLURM_JOB_ID" \
+        -v a="$ROOT" -v b="$ROOT/hpc" '$1 + 0 < me + 0 && ($2 == a || $2 == b) {print $1}')
+    if [ -n "$others" ]; then
+        echo "ERROR: job $others is already running from $ROOT; two jobs would overwrite"
+        echo "each other's files. Wait for it to finish (squeue -u $USER), then submit once."
+        exit 1
+    fi
+fi
+
 export CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$HOME/.local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
