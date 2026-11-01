@@ -1,5 +1,5 @@
 dynamic        ../../../HotSpot-7.0/standard/pair_algorithm/baseline_program  generate_epoch_traffic_baseline.py
 heat_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt
-gate           ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9
+heat_lpt_fill  ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_FILL=1
 gate_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_ORDER=lpt
-gate_lpt_fb    ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_ORDER=lpt MAPPER_GATE_FALLBACK=1
+gate_lpt_fill  ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_ORDER=lpt MAPPER_FILL=1
