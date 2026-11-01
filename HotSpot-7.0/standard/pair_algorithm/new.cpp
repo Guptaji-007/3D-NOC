@@ -93,6 +93,19 @@ bool place_early = false;
 // last finish last and set the makespan. Applies to the static plan and to
 // resume mode. Off by default (file order, the original algorithm).
 bool place_lpt = false;
+// Arrival times (MAPPER_ARRIVALS=<file>, one "<app id> <cycle>" per line; the
+// app id is the ledger's, graph tN = N + 1). An application does not exist
+// before it arrives: the static plan offers it only once its clock has
+// reached that cycle, and moves the clock to the next arrival as well as to
+// the next completion; resume mode never places it in an epoch that ends
+// before it arrives. Unset: every application arrives at cycle 0, and the
+// static plan is exactly the original algorithm.
+map<int, int> arrival_cycle;
+static int arrival_of(int app_id)
+{
+    map<int, int>::iterator it = arrival_cycle.find(app_id);
+    return it == arrival_cycle.end() ? 0 : it->second;
+}
 
 static vector<size_t> placement_order();
 set<int> early_started;   // placed this epoch ahead of their planned start
@@ -1447,6 +1460,29 @@ void free_mesh()
                 }
 }
 
+// The static plan's next event when arrival times are set: the earliest
+// arrival of an application not yet placed, or the earliest completion on
+// the chip, whichever comes first (a completion at the same cycle is
+// processed, and the arrival then counts as reached).
+void advance_time()
+{
+    int next_arrival = INT_MAX, next_death = INT_MAX;
+    for (size_t i = 0; i < apps.size(); i++)
+        if (!mapped[i] && arrival_of(apps[i].id) > total_sim_time)
+            next_arrival = min(next_arrival, arrival_of(apps[i].id));
+    for (int i = 0; i < Gh; i++)
+        for (int j = 0; j < Gl; j++)
+            for (int k = 0; k < Gw; k++)
+                if (mesh[k][j][i].task_id_int != -1)
+                    next_death = min(next_death, mesh[k][j][i].time_of_death);
+    if (next_arrival < next_death)
+    {
+        total_sim_time = next_arrival;
+        return;
+    }
+    free_mesh();
+}
+
 // ===================== Phase 3b: epoch resume mode =========================
 // The mapper is re-invoked at every epoch boundary with the runtime's view of
 // which applications finished, which are mid-flight, and where the mid-flight
@@ -1656,6 +1692,12 @@ void pair_algorithm_resume(double &algo_time)
         size_t i = order[k];
         if (mapped[i])
             continue;
+        if (arrival_of(apps[i].id) >= epoch_end)
+        {
+            cout << "Waiting Application " << apps[i].id
+                 << " (arrives at " << arrival_of(apps[i].id) << ")" << endl;
+            continue;
+        }
 
         // Just-in-time placement: an application whose scheduled start lies
         // beyond this epoch is left unplaced for now. Its cores are chosen in
@@ -1709,7 +1751,8 @@ void pair_algorithm_resume(double &algo_time)
             if (mapped[i])
                 continue;
             map<int, int>::iterator oit = resume_origin.find(apps[i].id);
-            if (oit != resume_origin.end() && oit->second >= epoch_end)
+            if (oit != resume_origin.end() && oit->second >= epoch_end
+                && arrival_of(apps[i].id) <= resume_start_cycle)
                 queue.push_back({oit->second, i});
         }
         if (place_lpt)
@@ -1757,20 +1800,27 @@ void pair_algorithm_resume(double &algo_time)
 void pair_algorithm(double& algo_time)
 {
     int cnt = 0;
+    bool first_round = true;
     while (cnt < apps.size())
     {
-        if (cnt != 0)
+        if (!arrival_cycle.empty())
+        {
+            if (!first_round)
+                advance_time();
+        }
+        else if (cnt != 0)
         {
             free_mesh();
             //fillGaps(); // Now uses reliability check
         }
+        first_round = false;
 
         Thermal_block();
         vector<size_t> order = placement_order();
         for (size_t k = 0; k < order.size(); k++)
         {
             size_t i = order[k];
-            if (!mapped[i])
+            if (!mapped[i] && arrival_of(apps[i].id) <= total_sim_time)
             {
                 int ans = starting_point_condition();
                 s = (ans) ? ((Gh * Gw * Gl) - extra) / 4 : 0;
@@ -1966,6 +2016,25 @@ int main(int argc, char *argv[])
         place_early = atoi(e) != 0;
     if (const char *e = getenv("MAPPER_ORDER"))
         place_lpt = !strcmp(e, "lpt");
+    if (const char *e = getenv("MAPPER_ARRIVALS"))
+        if (*e)
+        {
+            ifstream fa(e);
+            if (!fa.is_open())
+            {
+                cerr << "MAPPER_ARRIVALS: cannot open " << e << endl;
+                return 1;
+            }
+            string line;
+            while (getline(fa, line))
+            {
+                istringstream ss(line);
+                int id, cycle;
+                if (line.empty() || line[0] == '#' || !(ss >> id >> cycle))
+                    continue;
+                arrival_cycle[id] = cycle;
+            }
+        }
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
@@ -2024,6 +2093,9 @@ int main(int argc, char *argv[])
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
              << " jit=" << place_jit << " fill=" << place_fill
              << " early=" << place_early << " lpt=" << place_lpt << endl;
+    if (!arrival_cycle.empty())
+        cerr << "arrivals: " << arrival_cycle.size() << " applications from "
+             << getenv("MAPPER_ARRIVALS") << endl;
 
     graphsUpdating(argc, argv);
     compute_pir_scale();
@@ -2250,8 +2322,10 @@ int main(int argc, char *argv[])
             taskLedger << ",\n";
         ledger_first_app = false;
         taskLedger << "    {\"id\": " << apps[i].id
-                   << ", \"runtime\": " << apps[i].runtime
-                   << ", \"placed_epoch\": " << resume_placed_epoch[apps[i].id]
+                   << ", \"runtime\": " << apps[i].runtime;
+        if (!arrival_cycle.empty())   // only then, so the default ledger is unchanged
+            taskLedger << ", \"arrival\": " << arrival_of(apps[i].id);
+        taskLedger << ", \"placed_epoch\": " << resume_placed_epoch[apps[i].id]
                    << ", \"task_nodes\": [" << ledger_task_nodes.str() << "]"
                    << ", \"edges\": [" << ledger_edges.str() << "]}";
     }

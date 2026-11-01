@@ -31,6 +31,18 @@ MAPDIR=$BASE/HotSpot-7.0/standard/pair_algorithm
 GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph3.xml}
 GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
 REPS=${4:-5}
+# ARRIVALS=<file> (applications/make_arrivals.py): when each application is
+# launched. Every mapper - the static plans and the run-time mapper inside the
+# loop - reads it from MAPPER_ARRIVALS (exported after the MAPPER_* reset
+# below), so no application starts before it arrives. Unset: all at cycle 0.
+ARRIVALS=${ARRIVALS:-}
+arr_sum=none
+if [ -n "$ARRIVALS" ]; then
+    [ -f "$ARRIVALS" ] || { echo "no arrivals file $ARRIVALS"; exit 1; }
+    ARRIVALS=$(cd "$(dirname "$ARRIVALS")" && pwd)/$(basename "$ARRIVALS")
+    arr_sum=$(cksum < "$ARRIVALS" | awk '{print $1}')
+fi
+ARR_OPT=${ARRIVALS:+--arrivals $ARRIVALS}
 
 read -r -d '' DEFAULT_VARIANTS <<VAR
 dynamic       $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
@@ -44,12 +56,14 @@ done
 cd "$BIN" || exit 1
 # only the variant lines may set objective options
 for v in $(compgen -e | grep '^MAPPER_'); do unset "$v"; done
+[ -n "$ARRIVALS" ] && export MAPPER_ARRIVALS=$ARRIVALS
 
 for bin in $(echo "$VARIANTS" | awk 'NF {print $2}' | sort -u); do
     [ -x "$bin" ] || { echo "missing mapper binary $bin - build it first (see header)"; exit 1; }
 done
 
 echo "workload : $GRAPH"
+echo "arrivals : ${ARRIVALS:-none (all applications at cycle 0)}"
 # REUSE_BASELINE=1 keeps the static table from the previous comparison (the
 # static mapper runs HotSpot every round, ~20 min on graph3) - only if its
 # ledger holds exactly this graph's applications.
@@ -74,6 +88,7 @@ PY
 STATIC_ORDER=${STATIC_ORDER:-file}
 plan_matches() {   # plan_matches <table> <ledger> <order>: same graph AND same order
     [ -f "$1" ] && [ -f "$2" ] && [ "$(cat "$1.order" 2>/dev/null || echo file)" = "$3" ] \
+        && [ "$(cat "$1.arrivals" 2>/dev/null || echo none)" = "$arr_sum" ] \
         && python3 - "$GRAPH" "$2" <<'PY'
 import json, re, sys
 runtime = {}
@@ -95,6 +110,7 @@ make_plan() {   # make_plan <order> <table> <ledger>
     cp "$MAPDIR/mapping/test_traffic.txt" "$2"
     cp "$MAPDIR/mapping/task_ledger.json" "$3"
     echo "$1" > "$2.order"
+    echo "$arr_sum" > "$2.arrivals"
 }
 make_plan "$STATIC_ORDER" traffic_baseline.txt task_ledger_baseline.json
 if [ "$STATIC_ORDER" != file ]; then
@@ -112,16 +128,20 @@ for spec in $EXTRA_STATIC; do
     name=${spec%%:*}; alg=$BASE/HotSpot-7.0/standard/${spec#*:}
     [ -x "$alg/new_program" ] || { echo "no $alg/new_program - build it first"; exit 1; }
     if [ "${REUSE_BASELINE:-0}" = 1 ] && [ -f "traffic_$name.txt" ] \
-        && [ "$(cat "traffic_$name.txt.graph" 2>/dev/null)" = "$graph_sum" ]; then
+        && [ "$(cat "traffic_$name.txt.graph" 2>/dev/null)" = "$graph_sum $arr_sum" ]; then
         echo "==> static plan ($name): reusing traffic_$name.txt (REUSE_BASELINE=1)"
         continue
     fi
     echo "==> static plan ($name)"
     mkdir -p "$alg/mapping"
+    rm -f "$alg/mapping/test_traffic_apps.txt"
     ( cd "$alg" && ./new_program "$GRAPH" > /dev/null 2>&1 ) || { echo "$name mapper failed"; exit 1; }
     cp "$alg/mapping/test_traffic.txt" "traffic_$name.txt"
+    # which application each row belongs to (waiting time, arrival check)
+    cp "$alg/mapping/test_traffic_apps.txt" "traffic_$name.apps" 2>/dev/null \
+        || rm -f "traffic_$name.apps"
     cp "$(ls "$alg"/mapping/*report_values.txt | head -1)" "report_$name.txt"
-    echo "$graph_sum" > "traffic_$name.txt.graph"
+    echo "$graph_sum $arr_sum" > "traffic_$name.txt.graph"
 done
 # all plans must carry the same traffic (rate x active time), or the rows are
 # not comparable - report it loudly rather than compare unequal workloads
@@ -173,6 +193,7 @@ OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
 # the exact versions and settings of this comparison, kept with its results
 echo "$VARIANTS" > "$OUT/variants.txt"
+if [ -n "$ARRIVALS" ]; then cp "$ARRIVALS" "$OUT/arrivals.txt"; else rm -f "$OUT/arrivals.txt"; fi
 
 # KEEP_FULL=<k>: for the first k seeds, keep EVERY file of each run (all
 # per-epoch states and tables, resume files, the run's ledger and log) in
@@ -206,7 +227,7 @@ for rep in $(seq 1 "$REPS"); do
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
     keep_temp "$OUT/static/seed_$SEED"
     python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
-    python3 paper_metrics.py --initial task_ledger_baseline.json \
+    python3 paper_metrics.py --initial task_ledger_baseline.json $ARR_OPT \
         --json "$OUT/static/seed_$SEED/paper.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
@@ -233,7 +254,7 @@ for rep in $(seq 1 "$REPS"); do
             -traffic_epoch_generator keep_table_generator.py > "$OUT/static_fileorder/seed_$SEED.log" 2>&1
         keep_temp "$OUT/static_fileorder/seed_$SEED"
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_fileorder/seed_$SEED/hotspot.json" > /dev/null
-        python3 paper_metrics.py --initial task_ledger_fileorder.json \
+        python3 paper_metrics.py --initial task_ledger_fileorder.json $ARR_OPT \
             --json "$OUT/static_fileorder/seed_$SEED/paper.json" > /dev/null
         rm -f task_ledger.json
         keep_full "$OUT/static_fileorder/seed_$SEED" traffic_fileorder.txt "$OUT/static_fileorder/seed_$SEED.log"
@@ -249,7 +270,9 @@ for rep in $(seq 1 "$REPS"); do
             -traffic_epoch_generator keep_table_generator.py > "$OUT/static_$name/seed_$SEED.log" 2>&1
         keep_temp "$OUT/static_$name/seed_$SEED"
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
-        python3 paper_metrics.py --report "report_$name.txt" \
+        apps_opt=""
+        [ -f "traffic_$name.apps" ] && apps_opt="--table traffic_$name.txt --apps traffic_$name.apps"
+        python3 paper_metrics.py --report "report_$name.txt" $apps_opt $ARR_OPT \
             --json "$OUT/static_$name/seed_$SEED/paper.json" > /dev/null
         rm -f task_ledger.json
     done
@@ -282,7 +305,7 @@ for rep in $(seq 1 "$REPS"); do
         python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
         # metrics of the two reference papers (TSV edges, node layer, waiting
         # time, mapping time) from the placements this run actually used
-        python3 paper_metrics.py --initial task_ledger_baseline.json --epochs epoch_traffic \
+        python3 paper_metrics.py --initial task_ledger_baseline.json --epochs epoch_traffic $ARR_OPT \
             --json "$OUT/$NAME/seed_$SEED/paper.json" > /dev/null
         python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
         keep_full "$OUT/$NAME/seed_$SEED" traffic_baseline.txt "$OUT/$NAME/seed_$SEED.log"

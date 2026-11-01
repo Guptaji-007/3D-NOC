@@ -22,6 +22,9 @@ requires the two to agree:
       (own parser, own statistics), plus one cell worked out step by step
   V7  existing measurement / whole-run test suites pass on the kept runs
   V8  (with --temp-log) does the static TEMP_THRESHOLD ever block a tile?
+  V9  (with arrival times) no application starts before it arrives: every
+      run's metrics, and every edge of every ledger a kept run used, against
+      the arrivals file saved with the results
 
 Exit status 0 when every check passes.
 """
@@ -519,6 +522,49 @@ def check_v7(a: Audit, runs) -> None:
              f"({n} suite runs)", "\n".join(bad))
 
 
+def check_v9(a: Audit, root: Path, runs) -> None:
+    path = root / "arrivals.txt"
+    if not path.is_file():
+        a.result("V9", None, "no arrival times (every application queued at cycle 0)")
+        return
+    arrivals = {}
+    for line in path.read_text().splitlines():
+        f = line.split()
+        if len(f) >= 2 and not line.startswith("#"):
+            arrivals[int(f[0])] = int(f[1])
+    bad, n_runs, n_edges, no_ids = [], 0, 0, set()
+    # 1. every run (all versions, all seeds): starts as the metrics saw them
+    for pj in sorted(root.glob("*/seed_*/paper.json")):
+        m = json.loads(pj.read_text())
+        where = f"{pj.parent.parent.name}/{pj.parent.name}"
+        if m.get("early_starts") is None:
+            no_ids.add(pj.parent.parent.name)
+            continue
+        n_runs += 1
+        if m["early_starts"]:
+            bad.append(f"{where}: {m['early_starts']} applications started before arriving")
+    # 2. kept runs: every edge of every table the run used, straight from the
+    # ledgers (not through paper_metrics)
+    for name, seed, d in runs:
+        leds = sorted((d / "epoch_traffic").glob("ledger_epoch_*.json"))
+        leds += [p for p in (d / "task_ledger.json",) if p.is_file()]
+        for led in leds:
+            for app in json.loads(led.read_text()).get("apps", []):
+                due = arrivals.get(int(app["id"]), 0)
+                for e in app.get("edges", []):
+                    n_edges += 1
+                    if int(e["window_on"]) < due:
+                        bad.append(f"{name}/{seed} {led.name}: app {app['id']} opens at "
+                                   f"{e['window_on']}, arrives at {due}")
+                        break
+    a.result("V9", not bad and n_runs > 0,
+             f"no application starts before it arrives ({len(arrivals)} arrivals; "
+             f"{n_runs} runs' start times, {n_edges} ledger edges of the kept runs)",
+             "\n".join(bad))
+    if no_ids:
+        a.result("V9i", None, f"start times not recorded, not checked: {', '.join(sorted(no_ids))}")
+
+
 def check_v8(a: Audit, path: Path | None) -> None:
     if not path:
         a.result("V8", None, "static thermal threshold not checked (no --temp-log)")
@@ -570,6 +616,7 @@ def main() -> int:
     a.say("")
     check_v7(a, runs)
     check_v8(a, args.temp_log)
+    check_v9(a, args.root, runs)
 
     fails = [r for r in a.rows if r[1] == "FAIL"]
     passes = [r for r in a.rows if r[1] == "PASS"]
