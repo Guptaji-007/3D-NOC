@@ -514,7 +514,8 @@ def check_v7(a: Audit, runs) -> None:
             r = subprocess.run([sys.executable, str(HERE / script), "--bin-dir", str(d)],
                                capture_output=True, text=True)
             n += 1
-            tail = (r.stdout.strip().splitlines() or [""])[-1]
+            # a crash prints nothing to stdout: show the error instead
+            tail = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or [""])[-1]
             if r.returncode != 0:
                 bad.append(f"{name}/{seed} {label}: {tail}")
     a.result("V7", not bad and n > 0,
