@@ -55,7 +55,7 @@ read -r -d '' DEFAULT_VARIANTS <<VAR
 dynamic       $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
 dynamic_heat  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
 VAR
-if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(cat "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi
+if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi   # comments and blank lines dropped
 
 for d in "$BASE"/systemc-3.0.1/lib-*; do
     [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"

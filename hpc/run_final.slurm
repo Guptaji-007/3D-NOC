@@ -27,7 +27,7 @@
 #          results_final/<graph>_e<epoch>.txt (the table) and
 #          results_final/<graph>_e<epoch>_audit.txt (Phase 1 checks on it).
 
-set -e
+set -e -o pipefail   # a failed comparison stops the job, even though its output goes through tee
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ -d PAT-Noxim ] || [ ! -d ../PAT-Noxim ] || cd ..
 [ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_final.slurm"; exit 1; }
