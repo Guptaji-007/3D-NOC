@@ -73,6 +73,9 @@ VARIANTS=${VARIANTS:-variants_final.txt}
 RES=${RESULTS:-results_final}
 [ -f "$BIN/$VARIANTS" ] || { echo "no $BIN/$VARIANTS"; exit 1; }
 mkdir -p "$BIN/$RES"
+# what this job actually runs: a pull that did not happen shows up here
+echo "commit: $(git -C "$ROOT" log -1 --format='%h %s' 2>/dev/null || echo unknown)"
+echo "rows:   $(grep -v '^#' "$BIN/$VARIANTS" | awk 'NF {printf "%s ", $1}')"
 first=1
 for EPOCH in $EPOCHS; do
     TAG=${NAME}_e${EPOCH}
