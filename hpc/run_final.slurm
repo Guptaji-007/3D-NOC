@@ -66,6 +66,7 @@ MAPDIR=$ROOT/HotSpot-7.0/standard/pair_algorithm
 for m in baseline_program new_program; do
     [ -x "$MAPDIR/$m" ] || { echo "missing $MAPDIR/$m - build it on the login node (see header)"; exit 1; }
 done
+[ -x "$BIN/noxim" ] || { echo "missing $BIN/noxim - build it on the login node (see header)"; exit 1; }
 
 # VARIANTS / RESULTS / REUSE_FIRST are set by wrappers such as
 # hpc/run_sweep.slurm; the defaults are the Phase 2 comparison
