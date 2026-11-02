@@ -944,11 +944,12 @@ bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) con
 	// for the transient temperature to move). Power per unit as Noxim feeds
 	// HotSpot (getTransient*Power): dynamic energy since the previous state
 	// file plus static energy per cycle, over the epoch's length, times
-	// POWER_SCALING. The *SteadyState accumulators are cumulative since reset.
+	// POWER_SCALING, times -epoch_temp_scale (see NoximMain.cpp). The
+	// *SteadyState accumulators are cumulative since reset.
 	vector<double> tile_temp;
 	if (NoximGlobalParams::epoch_temp && cycle > epoch_prev_cycle) {
 		const double cycles = cycle - epoch_prev_cycle;
-		const double to_watt = POWER_SCALING / (cycles * (CYCLE_PERIOD) * 1e-9);   // CYCLE_PERIOD is an unbracketed macro
+		const double to_watt = POWER_SCALING * NoximGlobalParams::epoch_temp_scale / (cycles * (CYCLE_PERIOD) * 1e-9);   // CYCLE_PERIOD is an unbracketed macro
 		vector<double> pwr(epoch_prev_energy.size(), 0.0);
 		for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)
 		for (int y = 0; y < NoximGlobalParams::mesh_dim_y; y++)
