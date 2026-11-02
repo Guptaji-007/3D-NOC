@@ -17,6 +17,12 @@ epoch's length. The worst epoch is reported.
                       near-idle drain epoch one active tile would give a
                       huge, meaningless ratio
   mean hotspot ratio  the same ratio averaged over busy epochs
+
+With Noxim's -epoch_temp each tile also carries the steady-state temperature
+of its epoch's power ("temp_c"):
+  epoch peak temp     hottest tile, worst epoch                     (C)
+  epoch mean temp     average tile temperature, averaged over epochs
+                      weighted by epoch length                      (C)
 """
 from __future__ import annotations
 
@@ -40,7 +46,7 @@ def main() -> int:
         found.append((int(m.group(1)), p))
     found.sort()
 
-    prev, prev_cycle, epochs = {}, 0, []
+    prev, prev_cycle, epochs, temps = {}, 0, [], []
     for _, p in found:
         d = json.loads(p.read_text())
         routers = d.get("routers")
@@ -49,6 +55,9 @@ def main() -> int:
         cum = {int(r["node"]): float(r["router_dyn"]) + float(r["core_dyn"])
                for r in routers}
         cycles = d["cycle"] - prev_cycle
+        if cycles > 0 and "temp_c" in routers[0]:
+            t = [float(r["temp_c"]) for r in routers]
+            temps.append((max(t), sum(t) / len(t), cycles))
         if cycles > 0:
             epochs.append(({n: max(0.0, v - prev.get(n, 0.0)) / cycles
                             for n, v in cum.items()}, d["cycle"]))
@@ -88,6 +97,10 @@ def main() -> int:
             "busy epochs": len(ratios),
             "worst epoch ends at cycle": worst_cycle,
         })
+    if temps:
+        out["epoch peak temp"] = max(t for t, _, _ in temps)
+        out["epoch mean temp"] = (sum(m * c for _, m, c in temps)
+                                  / sum(c for _, _, c in temps))
 
     if args.json:
         args.json.write_text(json.dumps(out, indent=2))

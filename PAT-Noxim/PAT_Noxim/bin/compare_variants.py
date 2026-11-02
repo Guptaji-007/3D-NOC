@@ -81,6 +81,10 @@ def extras(log: Path) -> dict:
         for key in ("peak tile power", "peak region power", "peak hotspot ratio"):
             if isinstance(h.get(key), (int, float)):
                 out[key] = h[key]
+        for key, name in (("epoch peak temp", "epoch peak (C)"),
+                          ("epoch mean temp", "epoch mean (C)")):
+            if isinstance(h.get(key), (int, float)):
+                out[name] = h[key]
     temp = run / "temperature.csv"
     if temp.is_file():
         rows = [l.split(",") for l in temp.read_text().splitlines()[1:] if l.strip()]
@@ -177,7 +181,8 @@ def paired_delta(a: dict, b: dict, key: str):
 # temperature, or of a count that is often 0, would mean nothing
 ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
             "TSV edges": "", "node layer": "",
-            "steady peak (C)": " C", "steady avg (C)": " C"}
+            "steady peak (C)": " C", "steady avg (C)": " C",
+            "epoch peak (C)": " C", "epoch mean (C)": " C"}
 
 
 def steady_temps(path: Path, gw: int = 16, gl: int = 8) -> list[float]:
@@ -245,6 +250,8 @@ SIMPLE = [
     ("peak hotspot ratio", "peak hotspot ratio"),
     ("placements", "apps placed live"),
     ("peak temp (C)", "peak temp (C)"),
+    ("epoch peak (C)", "epoch peak temp (C)"),
+    ("epoch mean (C)", "epoch mean temp (C)"),
     ("wait mean (cyc)", "wait mean (cyc)"),
     ("wait max (cyc)", "wait max (cyc)"),
     ("TSV edges", "TSV edges"),
@@ -379,6 +386,7 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("peak tile power", "tile P"), ("total energy (J)", "energy"),
            ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
            ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg"),
+           ("epoch peak (C)", "ep. peak"), ("epoch mean (C)", "ep. mean"),
            ("wait mean (cyc)", "wait mean"), ("TSV edges", "TSV edges"),
            ("node layer", "node layer")]
 

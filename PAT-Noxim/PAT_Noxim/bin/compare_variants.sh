@@ -287,7 +287,7 @@ for rep in $(seq 1 "$REPS"); do
     fi   # RUN_STATIC
 
     echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do
-        [ -z "$NAME" ] && continue
+        case "$NAME" in ""|\#*) continue ;; esac   # blank or comment line
         mkdir -p "$OUT/$NAME"
         cp traffic_baseline.txt traffic_pair.txt
         cp task_ledger_baseline.json task_ledger.json

@@ -86,6 +86,22 @@ double place_heat_gate = 0.0;
 // ones), instead of waiting for the next epoch boundary. Early starts stay
 // gated. Off by default.
 bool place_gate_fallback = false;
+// Reliability term (MAPPER_REL=<weight> / --rel <weight>): each core is
+// charged its temperature-driven failure rate relative to the hottest core,
+//     rel = exp(Ea/k * (1/T_hottest - 1/T))   in (0, 1], hottest core = 1,
+// (Arrhenius, as in Black's equation for electromigration). The system fails
+// when any core fails, so its failure rate is the sum over cores, and heating
+// core i by dT adds about lambda_i * Ea/(k T_i^2) * dT: loading an already hot
+// core costs exponentially more than loading a cool one. Needs the T lines
+// of the resume file (Noxim -epoch_temp). Independent of the heat gate: use
+// either, or both. 0 = off.
+double place_rel = 0.0;
+double place_rel_ea = 0.9;      // activation energy in eV (MAPPER_REL_EA)
+// Absolute temperature limit (MAPPER_TEMP_LIMIT=<C> / --temp-limit <C>):
+// free cores at or above it are not offered, like the heat gate but on
+// measured temperature instead of activity relative to the hottest tile
+// (Li's thermal constraint). 0 = off.
+double place_temp_limit = 0.0;
 // Early start (resume mode with JIT): once every application whose turn has
 // come is placed, applications whose planned start is still in the future
 // are placed now if a region is free, in order of planned start, and start at
@@ -161,6 +177,10 @@ struct Core
     // Measured traffic through this tile's router over recent epochs,
     // normalised to [0,1]. From the resume file's C lines; zero otherwise.
     double congestion = 0.0;
+
+    // Failure rate relative to the hottest core, from the resume file's T
+    // lines (see place_rel); zero when no temperature was measured.
+    double rel = 0.0;
 
     // Updated signature to take int instead of string
     void updateOcc(int freeness, int t_id, int blockedNess)
@@ -955,6 +975,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                 vector<pair<Core*, Core*>> current_target_cores;
                 int steps = 0;
                 double heat = 0.0; // sum of per-brick heat, each in [0,1]
+                double rel = 0.0;  // sum of per-brick reliability weight, each in (0,1]
                 
                 // Sweep in an ox-plow (zig-zag) pattern starting from (cx, cy)
                 // We sweep downwards, bounding our horizontal width by 'w'
@@ -978,6 +999,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                             if (c1->isFree && c1->isnotBlocked && c2->isFree && c2->isnotBlocked) {
                                 current_target_cores.push_back({c1, c2});
                                 heat += 0.5 * (c1->heat + c2->heat);
+                                rel += c1->rel + c2->rel;   // both cores carry load
                             }
                         }
                     }
@@ -987,7 +1009,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                 // alpha = 1, beta = 0 the cost equals steps exactly, so this is
                 // the original "tightest footprint" rule, ties included.
                 if (current_target_cores.size() == numPairs) {
-                    double cost = place_alpha * steps + place_beta * heat;
+                    double cost = place_alpha * steps + place_beta * heat + place_rel * rel;
                     if (place_gamma != 0.0) {
                         int x0 = Gw, x1 = -1, y0 = Gl, y1 = -1;
                         for (size_t b = 0; b < current_target_cores.size(); b++) {
@@ -1043,17 +1065,18 @@ static vector<pair<Core*, Core*>> split_search(int numPairs) {
         sort(by_dist.begin(), by_dist.end());
 
         vector<pair<Core*, Core*>> cand;
-        double dist = 0.0, heat = 0.0, load = 0.0;
+        double dist = 0.0, heat = 0.0, load = 0.0, rel = 0.0;
         for (int k = 0; k < numPairs; k++) {
             pair<Core*, Core*> br = free_list[by_dist[k].second];
             cand.push_back(br);
             dist += by_dist[k].first;
             heat += 0.5 * (br.first->heat + br.second->heat);
             load += 0.5 * (br.first->congestion + br.second->congestion);
+            rel += br.first->rel + br.second->rel;
         }
         // No bounding box across layer pairs: congestion is the candidate's
         // own mean load, scaled by numPairs as in the sweep.
-        double cost = place_alpha * dist + place_beta * heat + place_gamma * load;
+        double cost = place_alpha * dist + place_beta * heat + place_gamma * load + place_rel * rel;
         if (cost < min_cost) {
             min_cost = cost;
             best = cand;
@@ -1507,6 +1530,7 @@ map<int, int> resume_remaining;             // app id -> leftover injection budg
 map<int, int> resume_origin;                // app id -> start cycle in the ORIGINAL schedule
 map<int, double> resume_heat;               // flat node id -> measured activity in [0,1]
 map<int, double> resume_congestion;         // flat node id -> measured router load in [0,1]
+map<int, double> resume_temp;               // flat node id -> measured temperature in C
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
@@ -1515,6 +1539,7 @@ map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node
 //   P <app_id> <task_index> <flat_node_id>
 //   H <flat_node_id> <heat>     measured, smoothed tile activity in [0,1]
 //   C <flat_node_id> <load>     measured, smoothed router load in [0,1]
+//   T <flat_node_id> <temp>     measured, smoothed tile temperature in C
 bool load_resume(const char *path)
 {
     ifstream fin(path);
@@ -1567,6 +1592,13 @@ bool load_resume(const char *path)
             if (ss >> node >> load)
                 resume_congestion[node] = load;
         }
+        else if (tag == "T")
+        {
+            int node;
+            double t;
+            if (ss >> node >> t)
+                resume_temp[node] = t;
+        }
     }
     return true;
 }
@@ -1608,6 +1640,30 @@ void apply_resume_state()
         int x = (node - z * Gw * Gl) % Gw;
         if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
             mesh[x][y][z].congestion = c->second;
+    }
+
+    // Measured temperature: reliability weight of every core, and the
+    // absolute temperature limit. Both only touch free-core selection.
+    double t_hot = -1e9;
+    for (map<int, double>::iterator t = resume_temp.begin(); t != resume_temp.end(); ++t)
+        t_hot = max(t_hot, t->second);
+    const double k_boltzmann = 8.617333e-5;   // eV/K
+    for (map<int, double>::iterator t = resume_temp.begin(); t != resume_temp.end(); ++t)
+    {
+        int node = t->first;
+        int z = node / (Gw * Gl);
+        int y = (node - z * Gw * Gl) / Gw;
+        int x = (node - z * Gw * Gl) % Gw;
+        if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
+        {
+            mesh[x][y][z].rel = exp(place_rel_ea / k_boltzmann
+                                    * (1.0 / (t_hot + 273.15) - 1.0 / (t->second + 273.15)));
+            if (place_temp_limit > 0.0 && t->second >= place_temp_limit && mesh[x][y][z].isnotBlocked)
+            {
+                mesh[x][y][z].isnotBlocked = 0;
+                gated_cores.push_back(&mesh[x][y][z]);
+            }
+        }
     }
 
     for (size_t i = 0; i < apps.size(); i++)
@@ -2042,6 +2098,12 @@ int main(int argc, char *argv[])
         place_early = atoi(e) != 0;
     if (const char *e = getenv("MAPPER_GATE_FALLBACK"))
         place_gate_fallback = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_REL"))
+        place_rel = atof(e);
+    if (const char *e = getenv("MAPPER_REL_EA"))
+        place_rel_ea = atof(e);
+    if (const char *e = getenv("MAPPER_TEMP_LIMIT"))
+        place_temp_limit = atof(e);
     if (const char *e = getenv("MAPPER_ORDER"))
         place_lpt = !strcmp(e, "lpt");
     if (const char *e = getenv("MAPPER_ARRIVALS"))
@@ -2085,6 +2147,12 @@ int main(int argc, char *argv[])
             place_early = true;
         else if (!strcmp(argv[a], "--gate-fallback"))
             place_gate_fallback = true;
+        else if (!strcmp(argv[a], "--rel") && a + 1 < argc)
+            place_rel = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--rel-ea") && a + 1 < argc)
+            place_rel_ea = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--temp-limit") && a + 1 < argc)
+            place_temp_limit = atof(argv[++a]);
         else if (!strcmp(argv[a], "--lpt"))
             place_lpt = true;
         else
@@ -2115,16 +2183,23 @@ int main(int argc, char *argv[])
     // static path keeps evicting and retrying as before.
     place_fill = place_fill && resume_mode;
     place_early = place_early && resume_mode && place_jit;
-    place_gate_fallback = place_gate_fallback && resume_mode && place_heat_gate > 0.0;
+    place_gate_fallback = place_gate_fallback && resume_mode
+                          && (place_heat_gate > 0.0 || place_temp_limit > 0.0);
     bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
                               && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill
-                              && !place_early && !place_lpt && !place_gate_fallback);
+                              && !place_early && !place_lpt && !place_gate_fallback
+                              && place_rel == 0.0 && place_temp_limit == 0.0);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
              << " jit=" << place_jit << " fill=" << place_fill
              << " early=" << place_early << " lpt=" << place_lpt
-             << " gate_fallback=" << place_gate_fallback << endl;
+             << " gate_fallback=" << place_gate_fallback
+             << " rel=" << place_rel << " rel_ea=" << place_rel_ea
+             << " temp_limit=" << place_temp_limit << endl;
+    if (resume_mode && (place_rel != 0.0 || place_temp_limit > 0.0) && resume_temp.empty())
+        cerr << "warning: MAPPER_REL / MAPPER_TEMP_LIMIT set but the resume file has no "
+                "temperatures (run Noxim with -epoch_temp); they have no effect" << endl;
     if (!arrival_cycle.empty())
         cerr << "arrivals: " << arrival_cycle.size() << " applications from "
              << getenv("MAPPER_ARRIVALS") << endl;
@@ -2201,7 +2276,10 @@ int main(int argc, char *argv[])
                    << ", \"fill\": " << (place_fill ? 1 : 0)
                    << ", \"early\": " << (place_early ? 1 : 0)
                    << ", \"lpt\": " << (place_lpt ? 1 : 0)
-                   << ", \"gate_fallback\": " << (place_gate_fallback ? 1 : 0) << "},\n";
+                   << ", \"gate_fallback\": " << (place_gate_fallback ? 1 : 0)
+                   << ", \"rel\": " << place_rel
+                   << ", \"rel_ea\": " << place_rel_ea
+                   << ", \"temp_limit\": " << place_temp_limit << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 

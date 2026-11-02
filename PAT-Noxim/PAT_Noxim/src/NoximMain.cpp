@@ -65,6 +65,7 @@ int                          NoximGlobalParams::traffic_distribution          = 
 char                         NoximGlobalParams::traffic_table_filename[128]   = DEFAULT_TRAFFIC_TABLE_FILENAME;
 int                          NoximGlobalParams::simulation_time               = DEFAULT_SIMULATION_TIME;
 int                          NoximGlobalParams::traffic_epoch_cycles          = 0;
+bool                         NoximGlobalParams::epoch_temp                    = false;
 char                         NoximGlobalParams::traffic_epoch_dir[256]        = "";
 char                         NoximGlobalParams::traffic_epoch_generator[256]  = "generate_epoch_traffic.py";
 char                         NoximGlobalParams::traffic_epoch_candidate[256]  = "";

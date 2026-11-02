@@ -1,0 +1,10 @@
+# Gate vs reliability (needs Noxim run with -epoch_temp: NOXIM_ARGS="-clean 0 -epoch_temp").
+# Same base for every row (JIT + heat term + longest-first); 2x2 on top of it:
+#   heat_lpt      neither
+#   gate_lpt      hot-area gate (tiles >= 90 % of the hottest's activity not offered)
+#   rel_lpt       reliability cost (Arrhenius failure rate of each core, MAPPER_REL)
+#   gate_rel_lpt  both
+heat_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt
+gate_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9
+rel_lpt        ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_REL=1
+gate_rel_lpt   ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1

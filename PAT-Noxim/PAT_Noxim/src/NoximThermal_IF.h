@@ -9,6 +9,7 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <algorithm>
 #include <fstream>
 
 //HotSpot source code
@@ -45,6 +46,10 @@ public:
 	}
 	void fpGenerator();  //floorplan Generator
 	void steadyTmp( NoximTile* t[MAX_STATIC_DIM][MAX_STATIC_DIM][MAX_STATIC_DIM]){ hs_steady(t); }
+	// Steady-state temperature (C) of each tile for one epoch's average power
+	// (pwr laid out like instPowerTrace: 3 per tile, router/mem/mac); a tile's
+	// value is the hottest of its three blocks. Leaves the transient model alone.
+	void epochSteady(const vector<double>& pwr, vector<double>& tile_temp);
 	void finish() { hs_finish(); }
 	
 private:

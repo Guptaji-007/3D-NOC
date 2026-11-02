@@ -322,7 +322,7 @@ def load_epoch_state(path: Path) -> dict:
     charges against its budget.
     """
     empty = {"done": set(), "armed": {}, "origin": {}, "runtime": {},
-             "heat": {}, "congestion": {}}
+             "heat": {}, "congestion": {}, "temp": {}}
     if not path.is_file():
         return empty
     try:
@@ -335,6 +335,7 @@ def load_epoch_state(path: Path) -> dict:
             "heat": {int(k): float(v) for k, v in data.get("heat", {}).items()},
             "congestion": {int(k): float(v)
                            for k, v in data.get("congestion", {}).items()},
+            "temp": {int(k): float(v) for k, v in data.get("temp", {}).items()},
         }
     except (ValueError, AttributeError) as error:
         raise ValueError(f"{path}: unreadable epoch-state file") from error
@@ -349,7 +350,7 @@ def save_epoch_state(path: Path, state: dict) -> None:
             json.dump({"done": sorted(state["done"]),
                        **{key: {str(k): v for k, v in sorted(state[key].items())}
                           for key in ("armed", "origin", "runtime", "heat",
-                                      "congestion")}},
+                                      "congestion", "temp")}},
                       handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -413,6 +414,26 @@ def measured_heat(history: list[dict], previous: dict[int, float],
         delta = max(0.0, value - before.get(node, 0.0))
         ema[node] = (smoothing * delta
                      + (1.0 - smoothing) * previous.get(node, delta))
+    return ema
+
+
+def measured_temp(history: list[dict], previous: dict[int, float],
+                  smoothing: float) -> dict[int, float]:
+    """Per-tile temperature (C) for the reliability-aware objective.
+
+    Noxim run with -epoch_temp gives each tile the steady-state temperature
+    of the epoch that just ended ("temp_c"). Smoothed like heat, which also
+    stands in for the chip's thermal inertia. Unlike heat it is NOT
+    normalised: failure rates depend on absolute temperature. Returns {}
+    when Noxim wrote no temperatures.
+    """
+    snapshots = [h["routers"] for h in history if h.get("routers")]
+    if not snapshots or "temp_c" not in snapshots[-1][0]:
+        return {}
+    ema = {}
+    for r in snapshots[-1]:
+        node, value = int(r["node"]), float(r["temp_c"])
+        ema[node] = smoothing * value + (1.0 - smoothing) * previous.get(node, value)
     return ema
 
 
@@ -526,13 +547,15 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
                       epoch_index: int, remaining: dict[int, int],
                       origin: dict[int, int],
                       heat: dict[int, float] | None = None,
-                      congestion: dict[int, float] | None = None) -> None:
+                      congestion: dict[int, float] | None = None,
+                      temp: dict[int, float] | None = None) -> None:
     """Line-oriented handoff to the mapper's --resume mode.
 
         S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
         P <app_id> <task_index> <flat_node_id>
         H <flat_node_id> <heat in [0,1]>
         C <flat_node_id> <router load in [0,1]>
+        T <flat_node_id> <temperature in C>
 
     Placements are emitted only for running applications: those are pinned
     exactly where they are so in-flight transfers are never disturbed. Done
@@ -569,6 +592,10 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
         # mapper's congestion weight (gamma) is non-zero.
         for node, value in sorted((congestion or {}).items()):
             handle.write(f"C {node} {value:.6f}\n")
+        # Measured, smoothed tile temperature; used only by the mapper's
+        # reliability term (MAPPER_REL) and absolute temperature gate.
+        for node, value in sorted((temp or {}).items()):
+            handle.write(f"T {node} {value:.3f}\n")
 
 
 def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
@@ -821,6 +848,8 @@ def main() -> int:
                                         args.heat_smoothing)
         durable["congestion"] = measured_congestion(
             history, durable["congestion"], args.heat_smoothing)
+        durable["temp"] = measured_temp(history, durable["temp"],
+                                        args.heat_smoothing)
         # Neighbourhood spreading (step 7) is applied to what the mapper sees,
         # not to the stored average, so the smoothing stays a pure time filter.
         lateral = float(os.environ.get("MAPPER_HEAT_LATERAL", "0") or 0)
@@ -828,7 +857,7 @@ def main() -> int:
         effective = spread_heat(durable["heat"], ledger["mesh"], lateral, vertical)
         write_resume_file(resume_file, ledger, status, epoch_index, remaining,
                           origin, normalise(effective),
-                          normalise(durable["congestion"]))
+                          normalise(durable["congestion"]), durable["temp"])
 
         def keep_previous_table(reason: str) -> int:
             # Noxim keeps the previous table when generation fails, so the

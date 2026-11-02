@@ -939,6 +939,33 @@ bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) con
 	}
 	fout << "\n  ],\n";
 
+	// -epoch_temp: steady-state temperature each tile would reach if this
+	// epoch's average power continued (an epoch of 50-100 ns is far too short
+	// for the transient temperature to move). Power per unit as Noxim feeds
+	// HotSpot (getTransient*Power): dynamic energy since the previous state
+	// file plus static energy per cycle, over the epoch's length, times
+	// POWER_SCALING. The *SteadyState accumulators are cumulative since reset.
+	vector<double> tile_temp;
+	if (NoximGlobalParams::epoch_temp && cycle > epoch_prev_cycle) {
+		const double cycles = cycle - epoch_prev_cycle;
+		const double to_watt = POWER_SCALING / (cycles * (CYCLE_PERIOD) * 1e-9);   // CYCLE_PERIOD is an unbracketed macro
+		vector<double> pwr(epoch_prev_energy.size(), 0.0);
+		for (int z = 0; z < NoximGlobalParams::mesh_dim_z; z++)
+		for (int y = 0; y < NoximGlobalParams::mesh_dim_y; y++)
+		for (int x = 0; x < NoximGlobalParams::mesh_dim_x; x++) {
+			NoximPower &pw = t[x][y][z]->r->stats.power;
+			int i = 3 * xyz2Id(x, y, z);
+			double e[3] = {pw.RouterPowerSteadyState, pw.MEMPowerSteadyState, pw.FPMACPowerSteadyState};
+			double s[3] = {pw.EstaticTransient, 0.5 * ENERGY_STATIC, 0.5 * ENERGY_STATIC};
+			for (int k = 0; k < 3; k++) {
+				pwr[i + k] = (max(0.0, e[k] - epoch_prev_energy[i + k]) + s[k] * cycles) * to_watt;
+				epoch_prev_energy[i + k] = e[k];
+			}
+		}
+		epoch_prev_cycle = cycle;
+		HS_interface->epochSteady(pwr, tile_temp);
+	}
+
 	// Per-tile activity for the heat-aware placement objective. Cumulative
 	// dynamic energy of each router and of its core since reset (the counters
 	// are only cleared in the reset phase), so the generator takes epoch
@@ -955,7 +982,10 @@ bool NoximNoC::writeRuntimeState(const char *filename, int epoch, int cycle) con
 		first = false;
 		fout << "    {\"node\": " << t[x][y][z]->r->local_id
 			 << ", \"router_dyn\": " << pw.getDynamicPower()
-			 << ", \"core_dyn\": " << pw.getCorePower() << "}";
+			 << ", \"core_dyn\": " << pw.getCorePower();
+		if (!tile_temp.empty())
+			fout << ", \"temp_c\": " << tile_temp[xyz2Id(x, y, z)];
+		fout << "}";
 	}
 	fout << "\n  ]\n";
 	fout << "}\n";

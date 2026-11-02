@@ -568,6 +568,8 @@ void parseCmdLine(int arg_num, char *arg_vet[])
 		NoximGlobalParams::buffer_alloc = true;
 	    else if (!strcmp(arg_vet[i], "-sim"))
 		NoximGlobalParams::simulation_time = atoi(arg_vet[++i]);
+	    else if (!strcmp(arg_vet[i], "-epoch_temp"))
+		NoximGlobalParams::epoch_temp = true;
 	    else if (!strcmp(arg_vet[i], "-traffic_epoch_cycles"))
 		NoximGlobalParams::traffic_epoch_cycles = atoi(arg_vet[++i]);
 	    else if (!strcmp(arg_vet[i], "-traffic_epoch_dir"))

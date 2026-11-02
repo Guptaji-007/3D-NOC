@@ -69,6 +69,11 @@ def main() -> int:
                     help="safety stop; default 4x the static horizon")
     ap.add_argument("--hotspot", default="",
                     help="x0,x1,y0,y1: tiles in this box get extra activity")
+    ap.add_argument("--temp", default="",
+                    help="base,span: write a STAND-IN temperature per tile, "
+                         "base + span * (epoch activity / busiest tile's), so "
+                         "the temperature-driven mapper options can be "
+                         "exercised without Noxim's thermal model")
     args = ap.parse_args()
 
     # Clear the output FIRST: if anything below fails, no earlier run's results
@@ -125,9 +130,15 @@ def main() -> int:
             for n in hot:
                 activity[n] += 50.0 * (t1 - t0) / 100.0
 
+    t_base, t_span = ((float(v) for v in args.temp.split(","))
+                      if args.temp else (0.0, 0.0))
+    previous = defaultdict(float)
     for k in range(1, max_epochs + 1):
         t0, t1 = (k - 1) * args.epoch, k * args.epoch
         simulate(t0, t1)
+        delta = {n: activity[n] - previous[n] for n in range(total_nodes)}
+        previous = defaultdict(float, activity)
+        busiest = max(delta.values()) or 1.0
 
         state = {
             "epoch": k, "cycle": t1,
@@ -139,7 +150,9 @@ def main() -> int:
                       for s, d, pir, on, off in live],
             # cumulative, like Noxim's counters; the generator takes deltas
             "routers": [{"node": n, "router_dyn": activity[n] * 1e-9,
-                         "core_dyn": activity[n] * 1e-9}
+                         "core_dyn": activity[n] * 1e-9,
+                         **({"temp_c": t_base + t_span * delta[n] / busiest}
+                            if args.temp else {})}
                         for n in range(total_nodes)],
         }
         state_path = epoch_dir / f"runtime_state_epoch_{k:03d}.json"

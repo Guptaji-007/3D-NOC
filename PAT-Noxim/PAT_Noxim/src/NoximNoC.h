@@ -201,6 +201,8 @@ SC_MODULE(NoximNoC)
 		instPowerTrace   .resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
 		overallPowerTrace.resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
 		TemperatureTrace .resize(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
+		epoch_prev_energy.assign(3*NoximGlobalParams::mesh_dim_x*NoximGlobalParams::mesh_dim_y*NoximGlobalParams::mesh_dim_z, 0);
+		epoch_prev_cycle = 0;
 		SC_METHOD(entry);
 		sensitive << reset;
 		sensitive << clock.pos();
@@ -223,6 +225,10 @@ SC_MODULE(NoximNoC)
 	    void buildMesh();
 		void entry();
 	    Thermal_IF* HS_interface;
+		// -epoch_temp: cumulative energy per unit (router, mem, mac per tile)
+		// and the cycle at the previous state file, for per-epoch power
+		mutable vector<double> epoch_prev_energy;
+		mutable int epoch_prev_cycle;
 	    ofstream live_temperature_log;
         //Power trace	
 		vector<double> instPowerTrace;
