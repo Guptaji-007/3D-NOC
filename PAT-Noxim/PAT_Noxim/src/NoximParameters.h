@@ -254,8 +254,11 @@
 #define HEAT_CAP_THERM_IF          4e6
 
 //<Resistivity in (m-K)/W>
-#define RESISTIVITY_SILICON        0.002//0.01
-#define RESISTIVITY_THERM_IF       0.02//0.25
+// HotSpot / PAT-Noxim originals (were 0.002 and 0.02: 5x and 12.5x too
+// conductive, which left the 3D stack within ~1 C everywhere, so no
+// placement could change a temperature)
+#define RESISTIVITY_SILICON        0.01
+#define RESISTIVITY_THERM_IF       0.25
 
 //<Thickness in m>
 #define THICKNESS_SILICON          0.00015
