@@ -17,7 +17,9 @@ requires the two to agree:
       per-tile energy counters
   V3  per-tile energy export  ==  Noxim's own end-of-run power and energy
   V4  makespan  ==  latest last-flit cycle over all flows in the state files
-  V5  peak tile / region power  ==  recomputed from the per-epoch states
+  V5  peak tile / region power  ==  recomputed from the per-epoch states;
+      with -epoch_temp also epoch peak / mean temperature and the MTTF
+      (reliability.py on the temperatures read here, not epoch_hotspot's)
   V6  every cell of the comparison table  ==  recomputed from the raw logs
       (own parser, own statistics), plus one cell worked out step by step
   V7  existing measurement / whole-run test suites pass on the kept runs
@@ -37,6 +39,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from reliability import system_mttf  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
@@ -336,7 +341,7 @@ def neighbours(n: int, gw: int, gl: int, gh: int):
 
 def check_v5(a: Audit, runs, dims) -> None:
     gw, gl, gh = dims
-    bad, n, tails = [], 0, []
+    bad, n, tails, n_temp = [], 0, [], 0
     for name, seed, d in runs:
         ep = d / "epoch_traffic"
         hj = d.parent / "hotspot.json"
@@ -344,6 +349,7 @@ def check_v5(a: Audit, runs, dims) -> None:
             continue
         saved = json.loads(hj.read_text())
         prev, prev_cycle, tile, region = {}, 0, 0.0, 0.0
+        temps = []                 # (per-tile C in node order, cycles)
         for st in epoch_states(ep):
             cum = energies(st, "heat")
             if not cum:
@@ -354,9 +360,20 @@ def check_v5(a: Audit, runs, dims) -> None:
                 tile = max(tile, max(p.values()))
                 region = max(region, max(v + sum(p.get(m, 0.0) for m in neighbours(k, gw, gl, gh))
                                          for k, v in p.items()))
+                rs = st.get("routers") or []
+                if rs and all("temp_c" in r for r in rs):
+                    by_node = {int(r["node"]): float(r["temp_c"]) for r in rs}
+                    temps.append(([by_node[k] for k in sorted(by_node)], cycles))
             prev, prev_cycle = cum, st["cycle"]
         n += 1
-        for key, mine in (("peak tile power", tile), ("peak region power", region)):
+        mine_all = [("peak tile power", tile), ("peak region power", region)]
+        if temps:
+            mine_all.append(("epoch peak temp", max(max(t) for t, _ in temps)))
+            mine_all.append(("epoch mean temp", sum(sum(t) / len(t) * c for t, c in temps)
+                             / sum(c for _, c in temps)))
+            mine_all += list(system_mttf(temps).items())
+            n_temp += 1
+        for key, mine in mine_all:
             theirs = saved.get(key)
             if not isinstance(theirs, (int, float)) or abs(mine - theirs) > 1e-9 * max(abs(mine), 1e-300):
                 bad.append(f"{name}/{seed} {key}: recomputed {mine:.6g}, table uses {theirs}")
@@ -366,7 +383,8 @@ def check_v5(a: Audit, runs, dims) -> None:
             if tot > 0:
                 tails.append((tot - sum(prev.values())) / tot)
     a.result("V5", not bad and n > 0,
-             f"peak tile and peak region power == independent recomputation ({n} runs)",
+             f"peak tile and peak region power == independent recomputation ({n} runs"
+             + (f"; epoch temperature and MTTF too, {n_temp} runs)" if n_temp else ")"),
              "\n".join(bad))
     if tails:
         a.result("V5t", None, f"activity after the last epoch boundary (not in the hot-spot "

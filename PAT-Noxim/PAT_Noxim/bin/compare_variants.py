@@ -47,6 +47,9 @@ METRICS = [
     ("hot reports", "reports >98C"),
     ("steady peak (C)", "steady peak"),
     ("steady avg (C)", "steady avg"),
+    ("epoch peak (C)", "epoch peak"),
+    ("epoch mean (C)", "epoch mean"),
+    ("MTTF (years)", "MTTF years"),
     ("placements", "placed live"),
     ("TSV edges", "TSV edges"),
     ("node layer", "node layer"),
@@ -82,7 +85,8 @@ def extras(log: Path) -> dict:
             if isinstance(h.get(key), (int, float)):
                 out[key] = h[key]
         for key, name in (("epoch peak temp", "epoch peak (C)"),
-                          ("epoch mean temp", "epoch mean (C)")):
+                          ("epoch mean temp", "epoch mean (C)"),
+                          ("mttf (years)", "MTTF (years)")):
             if isinstance(h.get(key), (int, float)):
                 out[name] = h[key]
     temp = run / "temperature.csv"
@@ -252,6 +256,7 @@ SIMPLE = [
     ("peak temp (C)", "peak temp (C)"),
     ("epoch peak (C)", "epoch peak temp (C)"),
     ("epoch mean (C)", "epoch mean temp (C)"),
+    ("MTTF (years)", "MTTF (years)"),
     ("wait mean (cyc)", "wait mean (cyc)"),
     ("wait max (cyc)", "wait max (cyc)"),
     ("TSV edges", "TSV edges"),
@@ -387,6 +392,7 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
            ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg"),
            ("epoch peak (C)", "ep. peak"), ("epoch mean (C)", "ep. mean"),
+           ("MTTF (years)", "MTTF"),
            ("wait mean (cyc)", "wait mean"), ("TSV edges", "TSV edges"),
            ("node layer", "node layer")]
 

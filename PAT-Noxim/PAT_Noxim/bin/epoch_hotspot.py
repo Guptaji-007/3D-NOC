@@ -23,6 +23,9 @@ of its epoch's power ("temp_c"):
   epoch peak temp     hottest tile, worst epoch                     (C)
   epoch mean temp     average tile temperature, averaged over epochs
                       weighted by epoch length                      (C)
+  mttf (years)        chip lifetime from those temperatures (reliability.py:
+                      RAMP EM, SM, TDDB, TC; sum of failure rates), and
+                      each mechanism's own (mttf EM (years), ...)
 """
 from __future__ import annotations
 
@@ -30,6 +33,8 @@ import argparse
 import json
 import re
 from pathlib import Path
+
+from reliability import system_mttf
 
 
 def main() -> int:
@@ -46,7 +51,7 @@ def main() -> int:
         found.append((int(m.group(1)), p))
     found.sort()
 
-    prev, prev_cycle, epochs, temps = {}, 0, [], []
+    prev, prev_cycle, epochs, temps, tile_temps = {}, 0, [], [], []
     for _, p in found:
         d = json.loads(p.read_text())
         routers = d.get("routers")
@@ -58,6 +63,7 @@ def main() -> int:
         if cycles > 0 and "temp_c" in routers[0]:
             t = [float(r["temp_c"]) for r in routers]
             temps.append((max(t), sum(t) / len(t), cycles))
+            tile_temps.append((t, cycles))
         if cycles > 0:
             epochs.append(({n: max(0.0, v - prev.get(n, 0.0)) / cycles
                             for n, v in cum.items()}, d["cycle"]))
@@ -101,6 +107,7 @@ def main() -> int:
         out["epoch peak temp"] = max(t for t, _, _ in temps)
         out["epoch mean temp"] = (sum(m * c for _, m, c in temps)
                                   / sum(c for _, _, c in temps))
+        out.update(system_mttf(tile_temps))
 
     if args.json:
         args.json.write_text(json.dumps(out, indent=2))
