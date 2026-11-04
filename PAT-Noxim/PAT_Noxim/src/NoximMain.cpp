@@ -67,9 +67,10 @@ int                          NoximGlobalParams::simulation_time               = 
 int                          NoximGlobalParams::traffic_epoch_cycles          = 0;
 bool                         NoximGlobalParams::epoch_temp                    = false;
 // 512 Niagara2 tiles x POWER_SCALING draw kilowatts; HotSpot's steady state is
-// linear in power (leakage off), so one factor sets the range: 0.037 puts the
-// static mapping's hottest epoch at ~90 C (45 C ambient) on graph3, 16x8x4
-// (unscaled it was ~1263 C: rise x 0.037)
+// linear in power (leakage off), so one factor sets the range. 0.037 with the
+// HotSpot silicon/TIM resistivities (NoximParameters.h): graph3, 16x8x4, the
+// static mapping's hottest epoch ~98 C, PAIR ~96 C, layers ~4 C apart (45 C
+// ambient)
 double                       NoximGlobalParams::epoch_temp_scale              = 0.037;
 char                         NoximGlobalParams::traffic_epoch_dir[256]        = "";
 char                         NoximGlobalParams::traffic_epoch_generator[256]  = "generate_epoch_traffic.py";
