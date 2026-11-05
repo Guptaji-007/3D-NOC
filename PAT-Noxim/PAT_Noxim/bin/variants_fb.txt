@@ -1,0 +1,8 @@
+# Is the 90 C limit usable as a preference? Without arrivals the hard limit costs running
+# time (+20.8 % / +13.8 %* vs longest-first static on graph3): layers run at 93-98 C, so it
+# blocks most of the chip. With MAPPER_GATE_FALLBACK=1 an application that does not fit
+# on the allowed cores gets the blocked ones offered again in the same epoch instead of waiting.
+# Run both without arrivals and with arrivals (NOXIM_ARGS="-clean 0 -epoch_temp").
+gate_rel_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1
+gate_rel_lim90     ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1 MAPPER_TEMP_LIMIT=90
+gate_rel_lim90_fb  ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1 MAPPER_TEMP_LIMIT=90 MAPPER_GATE_FALLBACK=1
