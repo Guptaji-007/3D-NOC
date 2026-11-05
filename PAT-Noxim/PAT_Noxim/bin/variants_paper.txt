@@ -1,3 +1,10 @@
-dynamic        ../../../HotSpot-7.0/standard/pair_algorithm/baseline_program  generate_epoch_traffic_baseline.py
-gate           ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9
-gate_lpt       ../../../HotSpot-7.0/standard/pair_algorithm/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_HEAT_GATE=0.9 MAPPER_ORDER=lpt
+# Our rows of the comparison with the existing algorithms (hpc/run_paper_table.slurm).
+#   dynamic         previous dynamic PAIR
+#   gate_lpt        no reliability in the mapping, to show what the reliability cost adds
+#   gate_rel_lpt    reliability cost, weight 1
+#   gate_rel_lim90  final version: reliability cost + cores at or above 90 C not offered
+#                   (tuned on graph3 with arrivals, PAPER_ALIGNED_PLAN.md 9.6, 9.7)
+dynamic         ../../../HotSpot-7.0/standard/pair_algorithm/baseline_program  generate_epoch_traffic_baseline.py
+gate_lpt        ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9
+gate_rel_lpt    ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1
+gate_rel_lim90  ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1 MAPPER_TEMP_LIMIT=90
