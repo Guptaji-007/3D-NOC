@@ -881,8 +881,15 @@ def main() -> int:
         (args.output.parent / f"mapper_epoch_{epoch_index:03d}.log").write_text(
             mapper_log, encoding="utf-8")
 
-        rows = [(s, d, pir, por, on, off, -1)
-                for s, d, pir, por, on, off in read_traffic_rows(produced)]
+        # An empty table is a normal outcome: nothing is running and the mapper
+        # placed nothing this epoch (a temperature limit can block every free
+        # core). It must take the kept-table path, which saves the smoothed heat
+        # and temperature; raising here lost them for every later epoch.
+        try:
+            rows = [(s, d, pir, por, on, off, -1)
+                    for s, d, pir, por, on, off in read_traffic_rows(produced)]
+        except ValueError as error:
+            return keep_previous_table(str(error))
         errors = check_invariants(rows, ledger, {}, start, end)
         if errors:
             return keep_previous_table("; ".join(errors))
