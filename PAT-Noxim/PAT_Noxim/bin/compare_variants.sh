@@ -31,6 +31,14 @@ MAPDIR=$BASE/HotSpot-7.0/standard/pair_algorithm
 GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph3.xml}
 GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
 REPS=${4:-5}
+# DIMS=<x>,<y>,<z>: chip size (default 16,8,4). The mappers fix the size at
+# compile time, so every mapper in this checkout must be built for it first
+# (hpc/build_shape.sh <x> <y> <z>); the static plan's ledger is checked below.
+# Noxim is compiled for at most 4 layers (DEFAULT_MESH_DIM_Z).
+DIMS=${DIMS:-16,8,4}
+IFS=, read -r DX DY DZ <<< "$DIMS"
+[ -n "${DZ:-}" ] && [ "$DZ" -le 4 ] || { echo "DIMS=$DIMS: need x,y,z with z <= 4 (Noxim build)"; exit 1; }
+NODES=$(( DX * DY * DZ ))
 # ARRIVALS=<file> (applications/make_arrivals.py): when each application is
 # launched. PAIR's static plans and the run-time mapper inside the loop read
 # it from MAPPER_ARRIVALS (exported after the MAPPER_* reset below), so no
@@ -103,13 +111,16 @@ STATIC_ORDER=${STATIC_ORDER:-file}
 plan_matches() {   # plan_matches <table> <ledger> <order>: same graph AND same order
     [ -f "$1" ] && [ -f "$2" ] && [ "$(cat "$1.order" 2>/dev/null || echo file)" = "$3" ] \
         && [ "$(cat "$1.arrivals" 2>/dev/null || echo none)" = "$arr_sum" ] \
-        && python3 - "$GRAPH" "$2" <<'PY'
+        && python3 - "$GRAPH" "$2" "$DIMS" <<'PY'
 import json, re, sys
 runtime = {}
 for app, w in re.findall(r'<node\s+title="t(\d+)_\d+"\s+label="[^"(]*\((\d+)\)"', open(sys.argv[1]).read()):
     runtime[int(app) + 1] = runtime.get(int(app) + 1, 0) + int(w)
-ledger = {int(a["id"]): int(a["runtime"]) for a in json.load(open(sys.argv[2]))["apps"]}
-sys.exit(0 if ledger == runtime else 1)
+led = json.load(open(sys.argv[2]))
+ledger = {int(a["id"]): int(a["runtime"]) for a in led["apps"]}
+mesh = led.get("mesh", {})
+dims = "%s,%s,%s" % (mesh.get("gw"), mesh.get("gl"), mesh.get("gh"))
+sys.exit(0 if ledger == runtime and dims == sys.argv[3] else 1)
 PY
 }
 make_plan() {   # make_plan <order> <table> <ledger>
@@ -127,6 +138,9 @@ make_plan() {   # make_plan <order> <table> <ledger>
     echo "$arr_sum" > "$2.arrivals"
 }
 make_plan "$STATIC_ORDER" traffic_baseline.txt task_ledger_baseline.json
+# the mapper must have been built for this chip (hpc/build_shape.sh)
+plan_dims=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["mesh"]; print("%s,%s,%s" % (m["gw"], m["gl"], m["gh"]))' task_ledger_baseline.json)
+[ "$plan_dims" = "$DIMS" ] || { echo "ERROR: the PAIR mapper here is built for $plan_dims, not DIMS=$DIMS (run hpc/build_shape.sh)"; exit 1; }
 if [ "$STATIC_ORDER" != file ]; then
     make_plan file traffic_fileorder.txt task_ledger_fileorder.json
 fi
@@ -137,7 +151,7 @@ fi
 # algorithm_dir is next to pair_algorithm/ and has a built new_program. Their
 # TSV edges, node layer and mapping time come from the report they print.
 EXTRA_STATIC=${EXTRA_STATIC:-}
-graph_sum=$(cksum < "$GRAPH" | awk '{print $1}')
+graph_sum="$(cksum < "$GRAPH" | awk '{print $1}')@$DIMS"
 for spec in $EXTRA_STATIC; do
     name=${spec%%:*}; alg=$BASE/HotSpot-7.0/standard/${spec#*:}
     [ -x "$alg/new_program" ] || { echo "no $alg/new_program - build it first"; exit 1; }
@@ -152,6 +166,11 @@ for spec in $EXTRA_STATIC; do
     cp "$alg/mapping/test_traffic.txt" "traffic_$name.txt"
     cp "$(ls "$alg"/mapping/*report_values.txt | head -1)" "report_$name.txt"
     echo "$graph_sum $arr_sum" > "traffic_$name.txt.graph"
+done
+for spec in $EXTRA_STATIC; do
+    awk -v n="$NODES" -v f="traffic_${spec%%:*}.txt" 'NF && $1 !~ /^%/ && ($1 >= n || $2 >= n) {bad=1}
+        END {if (bad) {print "ERROR: " f " uses nodes outside the " n "-node chip (build the mappers for DIMS)"; exit 1}}' \
+        "traffic_${spec%%:*}.txt" || exit 1
 done
 # all plans must carry the same traffic (rate x active time), or the rows are
 # not comparable - report it loudly rather than compare unequal workloads
@@ -183,6 +202,7 @@ echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
 # identical either way.
 NOXIM_ARGS=${NOXIM_ARGS:--clean 0}
 echo "noxim options: $NOXIM_ARGS"
+echo "chip: ${DX}x${DY}x${DZ}"
 
 # temperature log of the last run (Noxim writes one line per thermal report,
 # every 10,000 cycles), kept per run as temperature.csv
@@ -231,19 +251,19 @@ for rep in $(seq 1 "$REPS"); do
     # per-tile energy) for it too; reload is atomic, so the table is untouched.
     rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static/seed_$SEED"
     fresh_temp
-    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+    ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
         -traffic table traffic_baseline.txt \
         -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
     keep_temp "$OUT/static/seed_$SEED"
-    python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
     python3 paper_metrics.py --initial task_ledger_baseline.json $ARR_OPT \
         --json "$OUT/static/seed_$SEED/paper.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
     if [ "$rep" -eq 1 ] && [ "${PLAIN_CHECK:-1}" = 1 ]; then
         # once: running in epoch chunks must not change the simulation itself
-        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_baseline.txt > "$OUT/static_plain_check.log" 2>&1
         A=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static/seed_$SEED.log")
         B=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static_plain_check.log")
@@ -258,12 +278,12 @@ for rep in $(seq 1 "$REPS"); do
         echo "==> [seed $SEED] static_fileorder"
         rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_fileorder/seed_$SEED"
         fresh_temp
-        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_fileorder.txt \
             -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
             -traffic_epoch_generator keep_table_generator.py > "$OUT/static_fileorder/seed_$SEED.log" 2>&1
         keep_temp "$OUT/static_fileorder/seed_$SEED"
-        python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_fileorder/seed_$SEED/hotspot.json" > /dev/null
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static_fileorder/seed_$SEED/hotspot.json" > /dev/null
         python3 paper_metrics.py --initial task_ledger_fileorder.json $ARR_OPT \
             --json "$OUT/static_fileorder/seed_$SEED/paper.json" > /dev/null
         rm -f task_ledger.json
@@ -274,12 +294,12 @@ for rep in $(seq 1 "$REPS"); do
         echo "==> [seed $SEED] static_$name"
         rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_$name/seed_$SEED"
         fresh_temp
-        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table "traffic_$name.txt" \
             -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
             -traffic_epoch_generator keep_table_generator.py > "$OUT/static_$name/seed_$SEED.log" 2>&1
         keep_temp "$OUT/static_$name/seed_$SEED"
-        python3 epoch_hotspot.py epoch_traffic --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
         python3 paper_metrics.py --report "report_$name.txt" \
             --json "$OUT/static_$name/seed_$SEED/paper.json" > /dev/null
         rm -f task_ledger.json
@@ -294,7 +314,7 @@ for rep in $(seq 1 "$REPS"); do
         rm -rf epoch_traffic && mkdir -p epoch_traffic
         fresh_temp
         T0=$(date +%s)
-        env $ENVS ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        env $ENVS ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_pair.txt \
             -traffic_epoch_cycles "$EPOCH" \
             -traffic_epoch_dir epoch_traffic \
@@ -310,7 +330,7 @@ for rep in $(seq 1 "$REPS"); do
             "$OUT/$NAME/seed_$SEED/" 2>/dev/null
         LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)
         [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
-        python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
         # metrics of the two reference papers (TSV edges, node layer, waiting
         # time, mapping time) from the placements this run actually used
         python3 paper_metrics.py --initial task_ledger_baseline.json --epochs epoch_traffic $ARR_OPT \

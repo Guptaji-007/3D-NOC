@@ -10,7 +10,8 @@ at cycle 0. Then a static plan sees the whole workload in advance. With
 arrival times (Li et al., TPDS 2019), applications join while others run and
 a mapper has to decide with what is free at that moment.
 
-Arrivals are a Poisson process, as in Li: the first application arrives at
+Arrivals are a Poisson process (our choice: Li et al. map applications as they
+arrive at run time but do not state an arrival distribution): the first arrives at
 cycle 0 and the gaps between arrivals are random (exponential) with mean
 
     gap = (sum over applications of run time x tasks) / (cores x N x load)

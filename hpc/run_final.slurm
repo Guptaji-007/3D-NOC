@@ -92,7 +92,7 @@ for EPOCH in $EPOCHS; do
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" ) > "$BIN/$RES/$TAG.txt"
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --compact ) > "$BIN/$RES/${TAG}_compact.txt"
     # Phase 1 checks on these very results (seed 1 kept every file)
-    ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" \
+    ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" --dims "${DIMS:-16,8,4}" \
         --report "$RES/${TAG}_audit.txt" ) || echo "AUDIT FAILED for $TAG - see above"
     first=0
 done

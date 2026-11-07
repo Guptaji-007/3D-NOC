@@ -27,7 +27,8 @@
 # The arrivals file is made here (applications/make_arrivals.py, seed 1):
 # Poisson arrivals whose mean gap keeps `load` of the chip's cores busy.
 # Results: PAT-Noxim/PAT_Noxim/bin/results_arrivals_l<load>/<graph>_e<epoch>*.txt
-# (RESULTS=<dir> sbatch ... writes them to <dir> instead)
+# (RESULTS=<dir> sbatch ... writes them to <dir> instead; STATIC_ORDER=file starts every
+# dynamic row from the file-order plan instead of the longest-first one)
 # Temperature / reliability rows (gate vs Arrhenius cost, measured per epoch):
 #   NOXIM_ARGS="-clean 0 -epoch_temp" VARIANTS=variants_thermal.txt \
 #   RESULTS=results_arrivals_thermal sbatch hpc/run_arrivals.slurm
@@ -43,6 +44,6 @@ LOAD=${2:-0.8}
 case "$GRAPH" in /*) ;; *) GRAPH=$ROOT/$GRAPH ;; esac
 ARR=$ROOT/HotSpot-7.0/standard/applications/$(basename "$GRAPH" .xml)_arrivals_l$LOAD.txt
 python3 HotSpot-7.0/standard/applications/make_arrivals.py "$GRAPH" "$ARR" --load "$LOAD" || exit 1
-ARRIVALS=$ARR STATIC_ORDER=lpt EXTRA_STATIC= \
+ARRIVALS=$ARR STATIC_ORDER=${STATIC_ORDER:-lpt} EXTRA_STATIC= \
 VARIANTS=${VARIANTS:-variants_arrivals.txt} RESULTS=${RESULTS:-results_arrivals_l$LOAD} REUSE_FIRST=1 AUTO_SIM_PERCENT=100 \
     exec bash hpc/run_final.slurm "$GRAPH" 10 auto "50 100"
