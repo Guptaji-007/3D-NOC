@@ -60,7 +60,12 @@ def parse_log(path: Path) -> dict:
     for _, metrics in GROUPS:
         for label, pattern, cast in metrics:
             m = re.search(pattern, text)
-            out[label] = cast(m.group(1)) if m else None
+            try:
+                out[label] = cast(m.group(1)) if m else None
+            except ValueError:
+                # Noxim prints "-nan" (0/0) for an average with nothing to
+                # average; the pattern then captures just "-". Missing, not 0.
+                out[label] = None
 
     # dynamic-loop activity
     out["epoch reloads"] = len(re.findall(r"Reloaded traffic epoch", text))

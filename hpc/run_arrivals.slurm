@@ -43,7 +43,11 @@ GRAPH=${1:-HotSpot-7.0/standard/applications/graph3.xml}
 LOAD=${2:-0.8}
 case "$GRAPH" in /*) ;; *) GRAPH=$ROOT/$GRAPH ;; esac
 ARR=$ROOT/HotSpot-7.0/standard/applications/$(basename "$GRAPH" .xml)_arrivals_l$LOAD.txt
-python3 HotSpot-7.0/standard/applications/make_arrivals.py "$GRAPH" "$ARR" --load "$LOAD" || exit 1
+# arrivals are paced to the chip actually simulated (DIMS, default 16,8,4)
+IFS=, read -r DX DY DZ <<< "${DIMS:-16,8,4}"
+CORES=$(( DX * DY * DZ ))
+ARR=${ARR%.txt}_c$CORES.txt
+python3 HotSpot-7.0/standard/applications/make_arrivals.py "$GRAPH" "$ARR" --load "$LOAD" --cores "$CORES" || exit 1
 ARRIVALS=$ARR STATIC_ORDER=${STATIC_ORDER:-lpt} EXTRA_STATIC= \
 VARIANTS=${VARIANTS:-variants_arrivals.txt} RESULTS=${RESULTS:-results_arrivals_l$LOAD} REUSE_FIRST=1 AUTO_SIM_PERCENT=100 \
     exec bash hpc/run_final.slurm "$GRAPH" 10 auto "50 100"
