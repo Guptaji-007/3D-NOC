@@ -223,6 +223,7 @@ OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
 # the exact versions and settings of this comparison, kept with its results
 echo "$VARIANTS" > "$OUT/variants.txt"
+echo "$DIMS" > "$OUT/dims.txt"      # chip size, for TSV utilisation (compare_variants.py)
 if [ -n "$ARRIVALS" ]; then cp "$ARRIVALS" "$OUT/arrivals.txt"; else rm -f "$OUT/arrivals.txt"; fi
 
 # KEEP_FULL=<k>: for the first k seeds, keep EVERY file of each run (all

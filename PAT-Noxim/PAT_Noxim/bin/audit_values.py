@@ -398,13 +398,38 @@ def stats(xs: list[float]) -> tuple[float, float, float]:
     return m, sd, sd / math.sqrt(n) if n > 1 else 0.0
 
 
-def table_from_logs(root: Path) -> dict:
+def tsv_from_log(path: Path, makespan, dims) -> dict:
+    """TSV use, recomputed without parse_results.tsv_use: line by line, the
+    input port read from the '[p]' in the label (4 up and 5 down are the
+    vertical links, 0-5 all router-to-router hops), one value per layer."""
+    per_port = {}
+    for line in path.read_text(errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("Layer Routed flits["):
+            label, _, rest = s.partition(":")
+            per_port[int(label[label.index("[") + 1:label.index("]")])] = \
+                [float(v) for v in rest.split()]
+    if any(p not in per_port for p in range(6)):
+        return {}
+    vertical = sum(per_port[4]) + sum(per_port[5])
+    hops = sum(v for p in range(6) for v in per_port[p])
+    out = {"TSV flits": vertical}
+    if hops:
+        out["TSV share"] = vertical / hops * 100
+    if dims and makespan and len(per_port[4]) == dims[2] > 1:
+        channels = 2 * dims[0] * dims[1] * (dims[2] - 1)   # up + down per vertical link
+        out["TSV util"] = vertical / (channels * makespan) * 100
+    return out
+
+
+def table_from_logs(root: Path, dims=None) -> dict:
     """variant -> seed -> metric, from the raw logs and hotspot files only."""
     data = {}
     for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
         for log in sorted(vdir.glob("seed_*.log")):
             seed = log.stem.split("_")[1]
             m = read_log(log)
+            m.update(tsv_from_log(log, m.get("makespan"), dims))
             hj = vdir / f"seed_{seed}" / "hotspot.json"
             if hj.is_file():
                 h = json.loads(hj.read_text())
@@ -460,12 +485,12 @@ def my_cell(a: dict, b: dict, key: str):
     return m / base * 100, mark, seeds, diffs, base, sd, se
 
 
-def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
+def check_v6(a: Audit, root: Path, example: tuple[str, str, str], dims=None) -> None:
     sys.path.insert(0, str(HERE))
     import compare_variants as cv          # the code that printed the table
     cv.TEST = "t"
     theirs = cv.load(root)
-    mine = table_from_logs(root)
+    mine = table_from_logs(root, dims)
     their_key = {"flits": "received flits", "avg delay": "avg delay (cyc)",
                  "max delay": "max delay (cyc)", "buffer wait": "avg buffer wait (cyc)",
                  "throughput": "avg throughput", "energy": "total energy (J)",
@@ -473,7 +498,9 @@ def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
                  "peak tile P": "peak tile power", "peak region P": "peak region power",
                  "peak temp": "peak temp (C)", "avg temp": "avg temp (C)",
                  "hot reports": "hot reports",
-                 "steady peak": "steady peak (C)", "steady avg": "steady avg (C)"}
+                 "steady peak": "steady peak (C)", "steady avg": "steady avg (C)",
+                 "TSV flits": "TSV flits", "TSV share": "TSV share (%)",
+                 "TSV util": "TSV util (%)"}
     static = mine.get("static", {})
     ref = mine.get("dynamic", {})
     bad, cells = [], 0
@@ -631,7 +658,7 @@ def main() -> int:
     check_v3(a, runs)
     check_v4(a, runs)
     check_v5(a, runs, dims)
-    check_v6(a, args.root, tuple(args.example.split(",")))
+    check_v6(a, args.root, tuple(args.example.split(",")), dims)
     a.say("")
     check_v7(a, runs)
     check_v8(a, args.temp_log)

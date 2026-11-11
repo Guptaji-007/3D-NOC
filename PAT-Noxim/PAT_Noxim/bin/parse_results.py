@@ -67,12 +67,37 @@ def parse_log(path: Path) -> dict:
                 # average; the pattern then captures just "-". Missing, not 0.
                 out[label] = None
 
+    out.update(tsv_use(text))
+
     # dynamic-loop activity
     out["epoch reloads"] = len(re.findall(r"Reloaded traffic epoch", text))
     out["generator failures"] = len(re.findall(r"Traffic generator failed", text))
     out["table kept (no regen)"] = len(re.findall(r"keeping current table", text))
     out["workload completed early"] = len(re.findall(r"Workload complete at cycle", text))
     return out
+
+
+def tsv_use(text: str) -> dict:
+    """TSV (vertical link) use, from Noxim's end-of-run report.
+
+    Noxim prints, for every input port p of the routers and every layer, how
+    many flits the routers accepted on it ("Layer Routed flits[p]": p = 0-3
+    north/east/south/west, 4 up, 5 down, 6 local). A flit accepted on port 4
+    or 5 has just crossed a vertical link, i.e. a TSV, so
+        TSV flits      = flits accepted on ports 4 and 5 (every TSV crossing)
+        TSV share (%)  = TSV flits / flits accepted on ports 0-5
+                         (vertical hops as a share of all router-to-router hops)
+    The layer count is the number of values on a line. TSV utilisation needs
+    the chip's width and length as well, so compare_variants.load adds it."""
+    ports = {int(p): [int(v) for v in vals.split()]
+             for p, vals in re.findall(r"Layer Routed flits\[(\d)\]\s*:([^\n]*)", text)}
+    if not all(p in ports for p in range(6)):
+        return {}                                   # a report without the counters
+    tsv = sum(ports[4]) + sum(ports[5])
+    hops = sum(sum(ports[p]) for p in range(6))
+    return {"TSV flits": float(tsv),
+            "TSV share (%)": 100.0 * tsv / hops if hops else None,
+            "layers": len(ports[4])}
 
 
 def parse_temperature(path: Path | None) -> dict:

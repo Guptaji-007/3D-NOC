@@ -18,7 +18,9 @@ METRICS = [("time_cyc", "makespan (cyc)"), ("delay_cyc", "avg delay (cyc)"),
            ("maxdelay_cyc", "max delay (cyc)"), ("energy_J", "total energy (J)"),
            ("peak_C", "epoch peak (C)"), ("mean_C", "epoch mean (C)"),
            ("mttf_y", "MTTF (years)"), ("wait_cyc", "wait mean (cyc)"),
-           ("flits", "received flits")]
+           ("flits", "received flits"), ("tsv_edges", "TSV edges"),
+           ("node_layer", "node layer"), ("tsv_flits", "TSV flits"),
+           ("tsv_share_pct", "TSV share (%)"), ("tsv_util_pct", "TSV util (%)")]
 
 
 def stats(vals):

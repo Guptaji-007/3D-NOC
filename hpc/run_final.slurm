@@ -91,6 +91,7 @@ for EPOCH in $EPOCHS; do
     # the tables alone, for the report: full grid, and one row per version
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" ) > "$BIN/$RES/$TAG.txt"
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --compact ) > "$BIN/$RES/${TAG}_compact.txt"
+    ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --absolute ) > "$BIN/$RES/${TAG}_absolute.txt"
     # Phase 1 checks on these very results (seed 1 kept every file)
     ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" --dims "${DIMS:-16,8,4}" \
         --report "$RES/${TAG}_audit.txt" ) || echo "AUDIT FAILED for $TAG - see above"

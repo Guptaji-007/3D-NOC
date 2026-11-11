@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from math import sqrt
@@ -53,6 +54,9 @@ METRICS = [
     ("placements", "placed live"),
     ("TSV edges", "TSV edges"),
     ("node layer", "node layer"),
+    ("TSV flits", "TSV flits"),
+    ("TSV share (%)", "TSV share %"),
+    ("TSV util (%)", "TSV util %"),
     ("wait mean (cyc)", "wait mean"),
     ("wait max (cyc)", "wait max"),
     ("map time (s)", "map time s"),
@@ -123,14 +127,44 @@ def extras(log: Path) -> dict:
     return out
 
 
+def chip_dims(root: Path):
+    """(x, y, z) of the chip a results folder was run on: dims.txt, written by
+    compare_variants.sh, or else the DIMS environment variable (for folders
+    made before dims.txt existed). None when neither is there."""
+    f = root / "dims.txt"
+    text = f.read_text().strip() if f.is_file() else os.environ.get("DIMS", "")
+    try:
+        x, y, z = (int(v) for v in text.split(","))
+        return x, y, z
+    except ValueError:
+        return None
+
+
+def tsv_util(m: dict, dims) -> float | None:
+    """Mean TSV utilisation (%): the share of cycles an average TSV carries a
+    flit, over the run's running time. A chip x*y*z has x*y*(z-1) vertical
+    links, each two TSV channels (up and down), and a channel carries at most
+    one flit per cycle."""
+    if not dims or m.get("TSV flits") is None or not m.get("makespan (cyc)"):
+        return None
+    x, y, z = dims
+    if z < 2 or m.get("layers") != z:      # report and chip size disagree
+        return None
+    return 100.0 * m["TSV flits"] / (2 * x * y * (z - 1) * m["makespan (cyc)"])
+
+
 def load(root: Path) -> dict[str, dict[str, dict]]:
     """variant -> seed -> metrics"""
     data: dict[str, dict[str, dict]] = {}
+    dims = chip_dims(root)
     for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
         for log in sorted(vdir.glob("seed_*.log")):
             seed = log.stem.split("_")[1]
             m = parse_log(log)
             m.update(extras(log))
+            u = tsv_util(m, dims)
+            if u is not None:
+                m["TSV util (%)"] = u
             data.setdefault(vdir.name, {})[seed] = m
     return data
 
@@ -185,6 +219,7 @@ def paired_delta(a: dict, b: dict, key: str):
 # temperature, or of a count that is often 0, would mean nothing
 ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
             "TSV edges": "", "node layer": "",
+            "TSV share (%)": " pp", "TSV util (%)": " pp",   # already %: percentage points
             "steady peak (C)": " C", "steady avg (C)": " C",
             "epoch peak (C)": " C", "epoch mean (C)": " C"}
 
@@ -261,6 +296,9 @@ SIMPLE = [
     ("wait max (cyc)", "wait max (cyc)"),
     ("TSV edges", "TSV edges"),
     ("node layer", "node layer"),
+    ("TSV flits", "TSV flits"),
+    ("TSV share (%)", "TSV share (%)"),
+    ("TSV util (%)", "TSV util (%)"),
     ("map time (s)", "map time (s)"),
 ]
 
@@ -313,6 +351,8 @@ def main() -> int:
                          "or the older |mean| > 2 standard errors")
     ap.add_argument("--compact", action="store_true",
                     help="one row per variant, one column per metric (for sweeps)")
+    ap.add_argument("--absolute", action="store_true",
+                    help="one row per algorithm with its own values (no differences)")
     args = ap.parse_args()
     global TEST
     TEST = args.test
@@ -345,6 +385,8 @@ def main() -> int:
             print(f"no results for {missing}; have {sorted(data)}")
             return 1
         data = {v: data[v] for v in keep}
+    if args.absolute:
+        return print_absolute(static, data)
     if args.compact:
         return print_compact(static, data, args.reference)
     if len(data) == 2:
@@ -394,7 +436,37 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("epoch peak (C)", "ep. peak"), ("epoch mean (C)", "ep. mean"),
            ("MTTF (years)", "MTTF"),
            ("wait mean (cyc)", "wait mean"), ("TSV edges", "TSV edges"),
-           ("node layer", "node layer")]
+           ("node layer", "node layer"), ("TSV share (%)", "TSV share"),
+           ("TSV util (%)", "TSV util")]
+
+# --absolute: every algorithm's own value (mean over seeds), no differences
+ABS_COLS = [("makespan (cyc)", "run time", "{:.0f}"), ("avg delay (cyc)", "avg delay", "{:.2f}"),
+            ("max delay (cyc)", "max delay", "{:.0f}"), ("total energy (J)", "energy J", "{:.4g}"),
+            ("epoch peak (C)", "peak C", "{:.2f}"), ("epoch mean (C)", "mean C", "{:.2f}"),
+            ("MTTF (years)", "MTTF y", "{:.2f}"), ("wait mean (cyc)", "wait", "{:.1f}"),
+            ("received flits", "flits", "{:.0f}"), ("TSV edges", "TSV edges", "{:.3f}"),
+            ("node layer", "node layer", "{:.3f}"), ("TSV flits", "TSV flits", "{:.0f}"),
+            ("TSV share (%)", "TSV share%", "{:.2f}"), ("TSV util (%)", "TSV util%", "{:.3f}")]
+
+
+def print_absolute(static: dict, data: dict) -> int:
+    """Rows = algorithms (static first), columns = each metric's own value."""
+    rows = [("static", static)] + [(n, r) for n, r in data.items()]
+    seeds = len(static)
+    print(f"\n{seeds} seed{'s' if seeds != 1 else ''}; each cell = the algorithm's own value"
+          f"{' (mean over seeds)' if seeds > 1 else ''}; '-' = not measured for it")
+    print(f"{'':<20}" + "".join(f"{label:>12}" for _, label, _ in ABS_COLS))
+    for name, runs in rows:
+        cells = []
+        for key, _, f in ABS_COLS:
+            vals = [m[key] for m in runs.values() if isinstance(m.get(key), (int, float))]
+            cells.append(f.format(sum(vals) / len(vals)) if vals else "-")
+        print(f"{name:<20}" + "".join(f"{c:>12}" for c in cells))
+    print("run time = cycle the last packet arrived; peak/mean C = per-epoch temperature; "
+          "TSV edges = share of application edges on vertically adjacent cores (PAIR's "
+          "metric); TSV flits = flits that crossed a TSV; TSV share = TSV crossings / all "
+          "router-to-router hops; TSV util = share of cycles an average TSV channel carries a flit")
+    return 0
 
 
 def print_compact(static: dict, data: dict, reference: str) -> int:
@@ -410,8 +482,8 @@ def print_compact(static: dict, data: dict, reference: str) -> int:
             continue
         rows = [n for n in data if n != ref_name]
         print(f"\nvs {ref_name}")
-        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in cols))
         tests = stars = 0
+        table = []
         for n in rows:
             cells = []
             for key, _ in cols:
@@ -420,7 +492,13 @@ def print_compact(static: dict, data: dict, reference: str) -> int:
                 if p and p[1] in ("*", "ns"):
                     tests += 1
                     stars += p[1] == "*"
-            print(f"{n:<10}" + "".join(f"{c:>12}" for c in cells))
+            table.append((n, cells))
+        # 12 wide as before, wider only where a cell would not fit
+        widths = [max([12] + [len(c) + 1 for _, cs in table for c in cs[i:i + 1]])
+                  for i in range(len(cols))]
+        print(f"{'':<10}" + "".join(f"{label:>{w}}" for (_, label), w in zip(cols, widths)))
+        for n, cells in table:
+            print(f"{n:<10}" + "".join(f"{c:>{w}}" for c, w in zip(cells, widths)))
         if tests:
             print(f"  {stars} of {tests} differences marked *; about {0.05 * tests:.1f} "
                   "would be marked * by chance alone (5 % each), so a lone * that does not "
