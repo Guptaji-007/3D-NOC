@@ -16,12 +16,13 @@ Beyond Noxim's own report it adds, per dynamic variant:
   hotspot       hottest tile's dynamic energy / mean tile energy over the run,
                 from the last runtime state (needs the router export in Noxim);
                 lower = activity spread more evenly = fewer thermal hot spots
-  placements / deferrals / fills / waits   from the generator's arming log
+  placements / deferrals / fills / waits / gate fallbacks   from the generator's arming log
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from math import sqrt
@@ -47,7 +48,18 @@ METRICS = [
     ("hot reports", "reports >98C"),
     ("steady peak (C)", "steady peak"),
     ("steady avg (C)", "steady avg"),
+    ("epoch peak (C)", "epoch peak"),
+    ("epoch mean (C)", "epoch mean"),
+    ("MTTF (years)", "MTTF years"),
     ("placements", "placed live"),
+    ("TSV edges", "TSV edges"),
+    ("node layer", "node layer"),
+    ("TSV flits", "TSV flits"),
+    ("TSV share (%)", "TSV share %"),
+    ("TSV util (%)", "TSV util %"),
+    ("wait mean (cyc)", "wait mean"),
+    ("wait max (cyc)", "wait max"),
+    ("map time (s)", "map time s"),
     ("wall s", "wall s"),
 ]
 
@@ -59,8 +71,14 @@ def extras(log: Path) -> dict:
         out["wall s"] = float(m.group(1))
     run = log.with_suffix("")          # seed_N.log -> seed_N/
     last = run / "last_state.json"
-    if last.is_file():
-        routers = json.loads(last.read_text()).get("routers") or []
+    try:
+        state = json.loads(last.read_text()) if last.is_file() else {}
+    except json.JSONDecodeError:
+        # empty or cut short: the run was killed, or is still being copied
+        print(f"warning: {last} is not valid JSON, hotspot skipped", file=sys.stderr)
+        state = {}
+    if state:
+        routers = state.get("routers") or []
         e = [float(r["router_dyn"]) + float(r["core_dyn"]) for r in routers]
         if e and sum(e) > 0:
             out["hotspot"] = max(e) / (sum(e) / len(e))
@@ -70,6 +88,11 @@ def extras(log: Path) -> dict:
         for key in ("peak tile power", "peak region power", "peak hotspot ratio"):
             if isinstance(h.get(key), (int, float)):
                 out[key] = h[key]
+        for key, name in (("epoch peak temp", "epoch peak (C)"),
+                          ("epoch mean temp", "epoch mean (C)"),
+                          ("mttf (years)", "MTTF (years)")):
+            if isinstance(h.get(key), (int, float)):
+                out[name] = h[key]
     temp = run / "temperature.csv"
     if temp.is_file():
         rows = [l.split(",") for l in temp.read_text().splitlines()[1:] if l.strip()]
@@ -77,9 +100,19 @@ def extras(log: Path) -> dict:
             out["peak temp (C)"] = max(float(r[1]) for r in rows)
             out["avg temp (C)"] = sum(float(r[2]) for r in rows) / len(rows)
             out["hot reports"] = float(sum(1 for r in rows if float(r[1]) > 98.0))
+    paper = run / "paper.json"
+    if paper.is_file():
+        pm = json.loads(paper.read_text())
+        for key, name in (("edges_on_tsv", "TSV edges"), ("avg_node_layer", "node layer"),
+                          ("wait_mean", "wait mean (cyc)"), ("wait_max", "wait max (cyc)"),
+                          ("mapper_seconds", "map time (s)")):
+            if isinstance(pm.get(key), (int, float)):
+                out[name] = float(pm[key])
     rt = run / "router_temp.txt"
     if rt.is_file():
-        st = steady_temps(rt)
+        # runs shorter than one thermal period (10,000 cycles) make Noxim
+        # divide by zero here and print nan: no steady-state value exists
+        st = [t for t in steady_temps(rt) if t == t and abs(t) != float("inf")]
         if st:
             out["steady peak (C)"] = max(st)
             out["steady avg (C)"] = sum(st) / len(st)
@@ -90,17 +123,48 @@ def extras(log: Path) -> dict:
         out["deferrals"] = sum(len(r.get("deferred", [])) for r in recs)
         out["waits"] = sum(len(r.get("waiting", [])) for r in recs)
         out["fills"] = sum(len(r.get("filled", [])) for r in recs)
+        out["gate fallbacks"] = sum(len(r.get("gate_fallback", [])) for r in recs)
     return out
+
+
+def chip_dims(root: Path):
+    """(x, y, z) of the chip a results folder was run on: dims.txt, written by
+    compare_variants.sh, or else the DIMS environment variable (for folders
+    made before dims.txt existed). None when neither is there."""
+    f = root / "dims.txt"
+    text = f.read_text().strip() if f.is_file() else os.environ.get("DIMS", "")
+    try:
+        x, y, z = (int(v) for v in text.split(","))
+        return x, y, z
+    except ValueError:
+        return None
+
+
+def tsv_util(m: dict, dims) -> float | None:
+    """Mean TSV utilisation (%): the share of cycles an average TSV carries a
+    flit, over the run's running time. A chip x*y*z has x*y*(z-1) vertical
+    links, each two TSV channels (up and down), and a channel carries at most
+    one flit per cycle."""
+    if not dims or m.get("TSV flits") is None or not m.get("makespan (cyc)"):
+        return None
+    x, y, z = dims
+    if z < 2 or m.get("layers") != z:      # report and chip size disagree
+        return None
+    return 100.0 * m["TSV flits"] / (2 * x * y * (z - 1) * m["makespan (cyc)"])
 
 
 def load(root: Path) -> dict[str, dict[str, dict]]:
     """variant -> seed -> metrics"""
     data: dict[str, dict[str, dict]] = {}
+    dims = chip_dims(root)
     for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
         for log in sorted(vdir.glob("seed_*.log")):
             seed = log.stem.split("_")[1]
             m = parse_log(log)
             m.update(extras(log))
+            u = tsv_util(m, dims)
+            if u is not None:
+                m["TSV util (%)"] = u
             data.setdefault(vdir.name, {})[seed] = m
     return data
 
@@ -154,7 +218,10 @@ def paired_delta(a: dict, b: dict, key: str):
 # shown as differences in their own unit: a percentage of a Celsius
 # temperature, or of a count that is often 0, would mean nothing
 ABSOLUTE = {"peak temp (C)": " C", "avg temp (C)": " C", "hot reports": "",
-            "steady peak (C)": " C", "steady avg (C)": " C"}
+            "TSV edges": "", "node layer": "",
+            "TSV share (%)": " pp", "TSV util (%)": " pp",   # already %: percentage points
+            "steady peak (C)": " C", "steady avg (C)": " C",
+            "epoch peak (C)": " C", "epoch mean (C)": " C"}
 
 
 def steady_temps(path: Path, gw: int = 16, gl: int = 8) -> list[float]:
@@ -221,6 +288,18 @@ SIMPLE = [
     ("peak region power", "peak region power"),
     ("peak hotspot ratio", "peak hotspot ratio"),
     ("placements", "apps placed live"),
+    ("peak temp (C)", "peak temp (C)"),
+    ("epoch peak (C)", "epoch peak temp (C)"),
+    ("epoch mean (C)", "epoch mean temp (C)"),
+    ("MTTF (years)", "MTTF (years)"),
+    ("wait mean (cyc)", "wait mean (cyc)"),
+    ("wait max (cyc)", "wait max (cyc)"),
+    ("TSV edges", "TSV edges"),
+    ("node layer", "node layer"),
+    ("TSV flits", "TSV flits"),
+    ("TSV share (%)", "TSV share (%)"),
+    ("TSV util (%)", "TSV util (%)"),
+    ("map time (s)", "map time (s)"),
 ]
 
 
@@ -238,9 +317,9 @@ def print_simple(static: dict, dyn: dict, heat: dict, seeds: int) -> None:
     for key, label in SIMPLE:
         print(f"{label:<20}{_mean(static, key):>12}{_mean(dyn, key):>12}"
               f"{_mean(heat, key):>12}"
-              f"{fmt(paired(static, dyn, key)):>17}"
-              f"{fmt(paired(static, heat, key)):>17}"
-              f"{fmt(paired(dyn, heat, key)):>15}")
+              f"{cell(static, dyn, key):>17}"
+              f"{cell(static, heat, key):>17}"
+              f"{cell(dyn, heat, key):>15}")
     print("\nDYNAMIC  = epoch regeneration, apps keep their static placement")
     print("DYN+HEAT = dynamic + just-in-time placement + heat term (beta = 1)")
     print("makespan = cycle the last flit arrived. If DYN+HEAT's latency gain comes with a")
@@ -272,6 +351,8 @@ def main() -> int:
                          "or the older |mean| > 2 standard errors")
     ap.add_argument("--compact", action="store_true",
                     help="one row per variant, one column per metric (for sweeps)")
+    ap.add_argument("--absolute", action="store_true",
+                    help="one row per algorithm with its own values (no differences)")
     args = ap.parse_args()
     global TEST
     TEST = args.test
@@ -304,6 +385,8 @@ def main() -> int:
             print(f"no results for {missing}; have {sorted(data)}")
             return 1
         data = {v: data[v] for v in keep}
+    if args.absolute:
+        return print_absolute(static, data)
     if args.compact:
         return print_compact(static, data, args.reference)
     if len(data) == 2:
@@ -330,7 +413,7 @@ def main() -> int:
             for n in names))
 
     print(f"\n{'loop activity (mean per run)':<30}")
-    for key in ("placements", "deferrals", "fills", "waits"):
+    for key in ("placements", "deferrals", "fills", "waits", "gate fallbacks"):
         print(f"{key:<14}" + "".join(f"{_mean(data[n], key):>{width * 2}}" for n in names))
 
     print(f"\n  * = real effect: {_rule(seeds)}"
@@ -349,7 +432,41 @@ COMPACT = [("received flits", "flits"), ("avg delay (cyc)", "avg delay"),
            ("makespan (cyc)", "makespan"), ("peak region power", "region P"),
            ("peak tile power", "tile P"), ("total energy (J)", "energy"),
            ("peak temp (C)", "peak temp"), ("avg temp (C)", "avg temp"),
-           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg")]
+           ("steady peak (C)", "st. peak"), ("steady avg (C)", "st. avg"),
+           ("epoch peak (C)", "ep. peak"), ("epoch mean (C)", "ep. mean"),
+           ("MTTF (years)", "MTTF"),
+           ("wait mean (cyc)", "wait mean"), ("TSV edges", "TSV edges"),
+           ("node layer", "node layer"), ("TSV share (%)", "TSV share"),
+           ("TSV util (%)", "TSV util")]
+
+# --absolute: every algorithm's own value (mean over seeds), no differences
+ABS_COLS = [("makespan (cyc)", "run time", "{:.0f}"), ("avg delay (cyc)", "avg delay", "{:.2f}"),
+            ("max delay (cyc)", "max delay", "{:.0f}"), ("total energy (J)", "energy J", "{:.4g}"),
+            ("epoch peak (C)", "peak C", "{:.2f}"), ("epoch mean (C)", "mean C", "{:.2f}"),
+            ("MTTF (years)", "MTTF y", "{:.2f}"), ("wait mean (cyc)", "wait", "{:.1f}"),
+            ("received flits", "flits", "{:.0f}"), ("TSV edges", "TSV edges", "{:.3f}"),
+            ("node layer", "node layer", "{:.3f}"), ("TSV flits", "TSV flits", "{:.0f}"),
+            ("TSV share (%)", "TSV share%", "{:.2f}"), ("TSV util (%)", "TSV util%", "{:.3f}")]
+
+
+def print_absolute(static: dict, data: dict) -> int:
+    """Rows = algorithms (static first), columns = each metric's own value."""
+    rows = [("static", static)] + [(n, r) for n, r in data.items()]
+    seeds = len(static)
+    print(f"\n{seeds} seed{'s' if seeds != 1 else ''}; each cell = the algorithm's own value"
+          f"{' (mean over seeds)' if seeds > 1 else ''}; '-' = not measured for it")
+    print(f"{'':<20}" + "".join(f"{label:>12}" for _, label, _ in ABS_COLS))
+    for name, runs in rows:
+        cells = []
+        for key, _, f in ABS_COLS:
+            vals = [m[key] for m in runs.values() if isinstance(m.get(key), (int, float))]
+            cells.append(f.format(sum(vals) / len(vals)) if vals else "-")
+        print(f"{name:<20}" + "".join(f"{c:>12}" for c in cells))
+    print("run time = cycle the last packet arrived; peak/mean C = per-epoch temperature; "
+          "TSV edges = share of application edges on vertically adjacent cores (PAIR's "
+          "metric); TSV flits = flits that crossed a TSV; TSV share = TSV crossings / all "
+          "router-to-router hops; TSV util = share of cycles an average TSV channel carries a flit")
+    return 0
 
 
 def print_compact(static: dict, data: dict, reference: str) -> int:
@@ -365,8 +482,8 @@ def print_compact(static: dict, data: dict, reference: str) -> int:
             continue
         rows = [n for n in data if n != ref_name]
         print(f"\nvs {ref_name}")
-        print(f"{'':<10}" + "".join(f"{label:>12}" for _, label in cols))
         tests = stars = 0
+        table = []
         for n in rows:
             cells = []
             for key, _ in cols:
@@ -375,7 +492,13 @@ def print_compact(static: dict, data: dict, reference: str) -> int:
                 if p and p[1] in ("*", "ns"):
                     tests += 1
                     stars += p[1] == "*"
-            print(f"{n:<10}" + "".join(f"{c:>12}" for c in cells))
+            table.append((n, cells))
+        # 12 wide as before, wider only where a cell would not fit
+        widths = [max([12] + [len(c) + 1 for _, cs in table for c in cs[i:i + 1]])
+                  for i in range(len(cols))]
+        print(f"{'':<10}" + "".join(f"{label:>{w}}" for (_, label), w in zip(cols, widths)))
+        for n, cells in table:
+            print(f"{n:<10}" + "".join(f"{c:>{w}}" for c, w in zip(cells, widths)))
         if tests:
             print(f"  {stars} of {tests} differences marked *; about {0.05 * tests:.1f} "
                   "would be marked * by chance alone (5 % each), so a lone * that does not "

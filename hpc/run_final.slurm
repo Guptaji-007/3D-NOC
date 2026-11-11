@@ -27,11 +27,26 @@
 #          results_final/<graph>_e<epoch>.txt (the table) and
 #          results_final/<graph>_e<epoch>_audit.txt (Phase 1 checks on it).
 
-set -e
+set -e -o pipefail   # a failed comparison stops the job, even though its output goes through tee
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 [ -d PAT-Noxim ] || [ ! -d ../PAT-Noxim ] || cd ..
 [ -d PAT-Noxim ] || { echo "run from the 3D_NoC directory: sbatch hpc/run_final.slurm"; exit 1; }
 ROOT=$PWD
+
+# Only one job may use this checkout at a time: every comparison shares the
+# working files in PAT_Noxim/bin (epoch_traffic/, traffic_*.txt, ...), and two
+# at once corrupt each other's runs. flock in compare_variants.sh does not
+# reach across compute nodes, so ask Slurm: if an older job from this
+# checkout is running, this one stops (the older one keeps going).
+if [ -n "${SLURM_JOB_ID:-}" ] && command -v squeue > /dev/null; then
+    others=$(squeue -h -u "$USER" -t RUNNING -o "%i %Z" | awk -v me="$SLURM_JOB_ID" \
+        -v a="$ROOT" -v b="$ROOT/hpc" '$1 + 0 < me + 0 && ($2 == a || $2 == b) {print $1}')
+    if [ -n "$others" ]; then
+        echo "ERROR: job $others is already running from $ROOT; two jobs would overwrite"
+        echo "each other's files. Wait for it to finish (squeue -u $USER), then submit once."
+        exit 1
+    fi
+fi
 
 export CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$HOME/.local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -51,6 +66,7 @@ MAPDIR=$ROOT/HotSpot-7.0/standard/pair_algorithm
 for m in baseline_program new_program; do
     [ -x "$MAPDIR/$m" ] || { echo "missing $MAPDIR/$m - build it on the login node (see header)"; exit 1; }
 done
+[ -x "$BIN/noxim" ] || { echo "missing $BIN/noxim - build it on the login node (see header)"; exit 1; }
 
 # VARIANTS / RESULTS / REUSE_FIRST are set by wrappers such as
 # hpc/run_sweep.slurm; the defaults are the Phase 2 comparison
@@ -58,6 +74,9 @@ VARIANTS=${VARIANTS:-variants_final.txt}
 RES=${RESULTS:-results_final}
 [ -f "$BIN/$VARIANTS" ] || { echo "no $BIN/$VARIANTS"; exit 1; }
 mkdir -p "$BIN/$RES"
+# what this job actually runs: a pull that did not happen shows up here
+echo "commit: $(git -C "$ROOT" log -1 --format='%h %s' 2>/dev/null || echo unknown)"
+echo "rows:   $(grep -v '^#' "$BIN/$VARIANTS" | awk 'NF {printf "%s ", $1}')"
 first=1
 for EPOCH in $EPOCHS; do
     TAG=${NAME}_e${EPOCH}
@@ -72,8 +91,9 @@ for EPOCH in $EPOCHS; do
     # the tables alone, for the report: full grid, and one row per version
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" ) > "$BIN/$RES/$TAG.txt"
     ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --compact ) > "$BIN/$RES/${TAG}_compact.txt"
+    ( cd "$BIN" && python3 compare_variants.py "$RES/$TAG" --absolute ) > "$BIN/$RES/${TAG}_absolute.txt"
     # Phase 1 checks on these very results (seed 1 kept every file)
-    ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" \
+    ( cd "$BIN" && python3 audit_values.py "$RES/$TAG" --dims "${DIMS:-16,8,4}" \
         --report "$RES/${TAG}_audit.txt" ) || echo "AUDIT FAILED for $TAG - see above"
     first=0
 done

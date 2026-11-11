@@ -1,0 +1,14 @@
+# Stage 2 of tuning gate_rel_lpt (needs NOXIM_ARGS="-clean 0 -epoch_temp"). Stage 1
+# (variants_tune.txt): weights 1, 3, 10 tied; only the temperature limit moved peak and
+# MTTF consistently, and 88 C cost makespan (+7.1 %* at e100). Every row keeps the
+# reliability cost at weight 1; the first row is the reference.
+#   lim90          limit between 92 (no effect) and 88 (makespan cost)
+#   g80, g95       activity gate level, no limit
+#   nogate_lim90   temperature limit instead of the activity gate
+#   nogate_lim88   same, at 88 C: is 88's makespan cost caused by blocking with both?
+gate_rel_lpt   ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1
+lim90          ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.9 MAPPER_REL=1 MAPPER_TEMP_LIMIT=90
+g80            ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.8 MAPPER_REL=1
+g95            ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_HEAT_GATE=0.95 MAPPER_REL=1
+nogate_lim90   ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_REL=1 MAPPER_TEMP_LIMIT=90
+nogate_lim88   ../../../HotSpot-7.0/standard/pair_algorithm/new_program  generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1 MAPPER_ORDER=lpt MAPPER_REL=1 MAPPER_TEMP_LIMIT=88

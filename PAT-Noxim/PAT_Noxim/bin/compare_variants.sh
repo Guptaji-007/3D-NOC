@@ -31,25 +31,61 @@ MAPDIR=$BASE/HotSpot-7.0/standard/pair_algorithm
 GRAPH=${3:-$BASE/HotSpot-7.0/standard/applications/graph3.xml}
 GRAPH=$(cd "$(dirname "$GRAPH")" && pwd)/$(basename "$GRAPH")
 REPS=${4:-5}
+# DIMS=<x>,<y>,<z>: chip size (default 16,8,4). The mappers fix the size at
+# compile time, so every mapper in this checkout must be built for it first
+# (hpc/build_shape.sh <x> <y> <z>); the static plan's ledger is checked below.
+# Noxim is compiled for at most 4 layers (DEFAULT_MESH_DIM_Z).
+DIMS=${DIMS:-16,8,4}
+IFS=, read -r DX DY DZ <<< "$DIMS"
+[ -n "${DZ:-}" ] && [ "$DZ" -le 4 ] || { echo "DIMS=$DIMS: need x,y,z with z <= 4 (Noxim build)"; exit 1; }
+NODES=$(( DX * DY * DZ ))
+# ARRIVALS=<file> (applications/make_arrivals.py): when each application is
+# launched. PAIR's static plans and the run-time mapper inside the loop read
+# it from MAPPER_ARRIVALS (exported after the MAPPER_* reset below), so no
+# application starts before it arrives. Unset: all at cycle 0. The baseline
+# mappers (EXTRA_STATIC) are the published algorithms, unmodified, and know
+# nothing of arrivals, so the two cannot be combined.
+ARRIVALS=${ARRIVALS:-}
+arr_sum=none
+if [ -n "$ARRIVALS" ]; then
+    [ -f "$ARRIVALS" ] || { echo "no arrivals file $ARRIVALS"; exit 1; }
+    ARRIVALS=$(cd "$(dirname "$ARRIVALS")" && pwd)/$(basename "$ARRIVALS")
+    arr_sum=$(cksum < "$ARRIVALS" | awk '{print $1}')
+fi
+ARR_OPT=${ARRIVALS:+--arrivals $ARRIVALS}
+if [ -n "$ARRIVALS" ] && [ -n "${EXTRA_STATIC:-}" ]; then
+    echo "ARRIVALS and EXTRA_STATIC cannot be combined: the baseline mappers do not"
+    echo "read arrival times, so their plans would start applications before they arrive"
+    exit 1
+fi
 
 read -r -d '' DEFAULT_VARIANTS <<VAR
 dynamic       $MAPDIR/baseline_program  generate_epoch_traffic_baseline.py
 dynamic_heat  $MAPDIR/new_program       generate_epoch_traffic.py MAPPER_JIT=1 MAPPER_BETA=1
 VAR
-if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(cat "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi
+if [ -n "${VARIANTS_FILE:-}" ]; then VARIANTS=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$VARIANTS_FILE"); else VARIANTS=$DEFAULT_VARIANTS; fi   # comments and blank lines dropped
 
 for d in "$BASE"/systemc-3.0.1/lib-*; do
     [ -d "$d" ] && export LD_LIBRARY_PATH="$d:${LD_LIBRARY_PATH:-}"
 done
 cd "$BIN" || exit 1
+# Two comparisons must never run at once: they share the working files here
+# (epoch_traffic/, traffic_*.txt, task_ledger*.json) and would overwrite each
+# other's runs. The lock is held until this script exits.
+if command -v flock > /dev/null; then
+    exec 9> .compare_variants.lock
+    flock -n 9 || { echo "another compare_variants.sh is already running in $BIN - wait for it to finish"; exit 1; }
+fi
 # only the variant lines may set objective options
 for v in $(compgen -e | grep '^MAPPER_'); do unset "$v"; done
+[ -n "$ARRIVALS" ] && export MAPPER_ARRIVALS=$ARRIVALS
 
 for bin in $(echo "$VARIANTS" | awk 'NF {print $2}' | sort -u); do
     [ -x "$bin" ] || { echo "missing mapper binary $bin - build it first (see header)"; exit 1; }
 done
 
 echo "workload : $GRAPH"
+echo "arrivals : ${ARRIVALS:-none (all applications at cycle 0)}"
 # REUSE_BASELINE=1 keeps the static table from the previous comparison (the
 # static mapper runs HotSpot every round, ~20 min on graph3) - only if its
 # ledger holds exactly this graph's applications.
@@ -67,14 +103,82 @@ ledger = {int(a["id"]): int(a["runtime"]) for a in json.load(open("task_ledger_b
 sys.exit(0 if ledger == runtime else 1)
 PY
 }
-if [ "${REUSE_BASELINE:-0}" = 1 ] && baseline_matches; then
-    echo "==> baseline mapping: reusing traffic_baseline.txt (REUSE_BASELINE=1)"
-else
-    echo "==> baseline mapping (static table shared by every run)"
-    ( cd "$MAPDIR" && ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
-    cp "$MAPDIR/mapping/test_traffic.txt" traffic_baseline.txt
-    cp "$MAPDIR/mapping/task_ledger.json" task_ledger_baseline.json
+# STATIC_ORDER=lpt: the static plan offers applications longest runtime first
+# (Graham's rule) instead of in file order. The file-order plan is then also
+# made and simulated as an extra row, "static_fileorder", so every version can
+# be compared with both plans on the same seeds.
+STATIC_ORDER=${STATIC_ORDER:-file}
+plan_matches() {   # plan_matches <table> <ledger> <order>: same graph AND same order
+    [ -f "$1" ] && [ -f "$2" ] && [ "$(cat "$1.order" 2>/dev/null || echo file)" = "$3" ] \
+        && [ "$(cat "$1.arrivals" 2>/dev/null || echo none)" = "$arr_sum" ] \
+        && python3 - "$GRAPH" "$2" "$DIMS" <<'PY'
+import json, re, sys
+runtime = {}
+for app, w in re.findall(r'<node\s+title="t(\d+)_\d+"\s+label="[^"(]*\((\d+)\)"', open(sys.argv[1]).read()):
+    runtime[int(app) + 1] = runtime.get(int(app) + 1, 0) + int(w)
+led = json.load(open(sys.argv[2]))
+ledger = {int(a["id"]): int(a["runtime"]) for a in led["apps"]}
+mesh = led.get("mesh", {})
+dims = "%s,%s,%s" % (mesh.get("gw"), mesh.get("gl"), mesh.get("gh"))
+sys.exit(0 if ledger == runtime and dims == sys.argv[3] else 1)
+PY
+}
+make_plan() {   # make_plan <order> <table> <ledger>
+    if [ "${REUSE_BASELINE:-0}" = 1 ] && plan_matches "$2" "$3" "$1"; then
+        echo "==> static plan ($1 order): reusing $2 (REUSE_BASELINE=1)"
+        return 0
+    fi
+    echo "==> static plan ($1 order)"
+    local env_order=""
+    [ "$1" = lpt ] && env_order="MAPPER_ORDER=lpt"
+    ( cd "$MAPDIR" && env $env_order ./new_program "$GRAPH" >/dev/null 2>&1 ) || { echo "mapper failed"; exit 1; }
+    cp "$MAPDIR/mapping/test_traffic.txt" "$2"
+    cp "$MAPDIR/mapping/task_ledger.json" "$3"
+    echo "$1" > "$2.order"
+    echo "$arr_sum" > "$2.arrivals"
+}
+make_plan "$STATIC_ORDER" traffic_baseline.txt task_ledger_baseline.json
+# the mapper must have been built for this chip (hpc/build_shape.sh)
+plan_dims=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["mesh"]; print("%s,%s,%s" % (m["gw"], m["gl"], m["gh"]))' task_ledger_baseline.json)
+[ "$plan_dims" = "$DIMS" ] || { echo "ERROR: the PAIR mapper here is built for $plan_dims, not DIMS=$DIMS (run hpc/build_shape.sh)"; exit 1; }
+if [ "$STATIC_ORDER" != file ]; then
+    make_plan file traffic_fileorder.txt task_ledger_fileorder.json
 fi
+
+# EXTRA_STATIC="name:algorithm_dir ...": other mappers' static plans, simulated
+# on the same seeds as extra rows "static_<name>" - the PAIR paper's baselines,
+# e.g. "onruntime:onruntime_algorithm hybrid_dpso:hybrid_dpso_algorithm". Each
+# algorithm_dir is next to pair_algorithm/ and has a built new_program. Their
+# TSV edges, node layer and mapping time come from the report they print.
+EXTRA_STATIC=${EXTRA_STATIC:-}
+graph_sum="$(cksum < "$GRAPH" | awk '{print $1}')@$DIMS"
+for spec in $EXTRA_STATIC; do
+    name=${spec%%:*}; alg=$BASE/HotSpot-7.0/standard/${spec#*:}
+    [ -x "$alg/new_program" ] || { echo "no $alg/new_program - build it first"; exit 1; }
+    if [ "${REUSE_BASELINE:-0}" = 1 ] && [ -f "traffic_$name.txt" ] \
+        && [ "$(cat "traffic_$name.txt.graph" 2>/dev/null)" = "$graph_sum $arr_sum" ]; then
+        echo "==> static plan ($name): reusing traffic_$name.txt (REUSE_BASELINE=1)"
+        continue
+    fi
+    echo "==> static plan ($name)"
+    mkdir -p "$alg/mapping"
+    ( cd "$alg" && ./new_program "$GRAPH" > /dev/null 2>&1 ) || { echo "$name mapper failed"; exit 1; }
+    cp "$alg/mapping/test_traffic.txt" "traffic_$name.txt"
+    cp "$(ls "$alg"/mapping/*report_values.txt | head -1)" "report_$name.txt"
+    echo "$graph_sum $arr_sum" > "traffic_$name.txt.graph"
+done
+for spec in $EXTRA_STATIC; do
+    awk -v n="$NODES" -v f="traffic_${spec%%:*}.txt" 'NF && $1 !~ /^%/ && ($1 >= n || $2 >= n) {bad=1}
+        END {if (bad) {print "ERROR: " f " uses nodes outside the " n "-node chip (build the mappers for DIMS)"; exit 1}}' \
+        "traffic_${spec%%:*}.txt" || exit 1
+done
+# all plans must carry the same traffic (rate x active time), or the rows are
+# not comparable - report it loudly rather than compare unequal workloads
+for t in traffic_baseline.txt traffic_fileorder.txt $(for spec in $EXTRA_STATIC; do echo "traffic_${spec%%:*}.txt"; done); do
+    [ -f "$t" ] || continue
+    awk -v f="$t" 'NF && $1 !~ /^%/ {v += $3 * ($6 - $5); if ($6 > h) h = $6}
+        END {printf "    %-26s volume %9.1f packets, schedule ends at cycle %d\n", f, v, h}' "$t"
+done
 
 HORIZON=$(awk 'NF && $1 !~ /^%/ {if ($6 > m) m = $6} END {print m + 0}' traffic_baseline.txt)
 if [ "$SIM" = "auto" ]; then
@@ -98,6 +202,7 @@ echo "sim $SIM cycles, epoch $EPOCH, $REPS seeds"
 # identical either way.
 NOXIM_ARGS=${NOXIM_ARGS:--clean 0}
 echo "noxim options: $NOXIM_ARGS"
+echo "chip: ${DX}x${DY}x${DZ}"
 
 # temperature log of the last run (Noxim writes one line per thermal report,
 # every 10,000 cycles), kept per run as temperature.csv
@@ -118,6 +223,8 @@ OUT=${OUT_DIR:-variants}
 rm -rf "$OUT" && mkdir -p "$OUT/static"
 # the exact versions and settings of this comparison, kept with its results
 echo "$VARIANTS" > "$OUT/variants.txt"
+echo "$DIMS" > "$OUT/dims.txt"      # chip size, for TSV utilisation (compare_variants.py)
+if [ -n "$ARRIVALS" ]; then cp "$ARRIVALS" "$OUT/arrivals.txt"; else rm -f "$OUT/arrivals.txt"; fi
 
 # KEEP_FULL=<k>: for the first k seeds, keep EVERY file of each run (all
 # per-epoch states and tables, resume files, the run's ledger and log) in
@@ -145,17 +252,19 @@ for rep in $(seq 1 "$REPS"); do
     # per-tile energy) for it too; reload is atomic, so the table is untouched.
     rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static/seed_$SEED"
     fresh_temp
-    ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+    ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
         -traffic table traffic_baseline.txt \
         -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
         -traffic_epoch_generator keep_table_generator.py > "$OUT/static/seed_$SEED.log" 2>&1
     keep_temp "$OUT/static/seed_$SEED"
-    python3 epoch_hotspot.py epoch_traffic --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static/seed_$SEED/hotspot.json" > /dev/null
+    python3 paper_metrics.py --initial task_ledger_baseline.json $ARR_OPT \
+        --json "$OUT/static/seed_$SEED/paper.json" > /dev/null
     rm -f task_ledger.json   # the static run has no ledger of its own
     keep_full "$OUT/static/seed_$SEED" traffic_baseline.txt "$OUT/static/seed_$SEED.log"
     if [ "$rep" -eq 1 ] && [ "${PLAIN_CHECK:-1}" = 1 ]; then
         # once: running in epoch chunks must not change the simulation itself
-        ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_baseline.txt > "$OUT/static_plain_check.log" 2>&1
         A=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static/seed_$SEED.log")
         B=$(grep -E "Total received flits|Global average delay|Max delay|Total energy" "$OUT/static_plain_check.log")
@@ -166,17 +275,47 @@ for rep in $(seq 1 "$REPS"); do
             diff <(echo "$A") <(echo "$B") | head -8
         fi
     fi
+    if [ "$STATIC_ORDER" != file ]; then
+        echo "==> [seed $SEED] static_fileorder"
+        rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_fileorder/seed_$SEED"
+        fresh_temp
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+            -traffic table traffic_fileorder.txt \
+            -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
+            -traffic_epoch_generator keep_table_generator.py > "$OUT/static_fileorder/seed_$SEED.log" 2>&1
+        keep_temp "$OUT/static_fileorder/seed_$SEED"
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static_fileorder/seed_$SEED/hotspot.json" > /dev/null
+        python3 paper_metrics.py --initial task_ledger_fileorder.json $ARR_OPT \
+            --json "$OUT/static_fileorder/seed_$SEED/paper.json" > /dev/null
+        rm -f task_ledger.json
+        keep_full "$OUT/static_fileorder/seed_$SEED" traffic_fileorder.txt "$OUT/static_fileorder/seed_$SEED.log"
+    fi
+    for spec in $EXTRA_STATIC; do
+        name=${spec%%:*}
+        echo "==> [seed $SEED] static_$name"
+        rm -rf epoch_traffic && mkdir -p epoch_traffic "$OUT/static_$name/seed_$SEED"
+        fresh_temp
+        ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+            -traffic table "traffic_$name.txt" \
+            -traffic_epoch_cycles "$EPOCH" -traffic_epoch_dir epoch_traffic \
+            -traffic_epoch_generator keep_table_generator.py > "$OUT/static_$name/seed_$SEED.log" 2>&1
+        keep_temp "$OUT/static_$name/seed_$SEED"
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/static_$name/seed_$SEED/hotspot.json" > /dev/null
+        python3 paper_metrics.py --report "report_$name.txt" \
+            --json "$OUT/static_$name/seed_$SEED/paper.json" > /dev/null
+        rm -f task_ledger.json
+    done
     fi   # RUN_STATIC
 
     echo "$VARIANTS" | while read -r NAME MAPPER GEN ENVS; do
-        [ -z "$NAME" ] && continue
+        case "$NAME" in ""|\#*) continue ;; esac   # blank or comment line
         mkdir -p "$OUT/$NAME"
         cp traffic_baseline.txt traffic_pair.txt
         cp task_ledger_baseline.json task_ledger.json
         rm -rf epoch_traffic && mkdir -p epoch_traffic
         fresh_temp
         T0=$(date +%s)
-        env $ENVS ./noxim -dimx 16 -dimy 8 -dimz 4 -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
+        env $ENVS ./noxim -dimx $DX -dimy $DY -dimz $DZ -sim "$SIM" -seed "$SEED" $NOXIM_ARGS \
             -traffic table traffic_pair.txt \
             -traffic_epoch_cycles "$EPOCH" \
             -traffic_epoch_dir epoch_traffic \
@@ -192,7 +331,11 @@ for rep in $(seq 1 "$REPS"); do
             "$OUT/$NAME/seed_$SEED/" 2>/dev/null
         LAST=$(ls epoch_traffic/runtime_state_epoch_*.json 2>/dev/null | sort | tail -1)
         [ -n "$LAST" ] && cp "$LAST" "$OUT/$NAME/seed_$SEED/last_state.json"
-        python3 epoch_hotspot.py epoch_traffic --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
+        python3 epoch_hotspot.py epoch_traffic --dims "$DIMS" --json "$OUT/$NAME/seed_$SEED/hotspot.json" > /dev/null
+        # metrics of the two reference papers (TSV edges, node layer, waiting
+        # time, mapping time) from the placements this run actually used
+        python3 paper_metrics.py --initial task_ledger_baseline.json --epochs epoch_traffic $ARR_OPT \
+            --json "$OUT/$NAME/seed_$SEED/paper.json" > /dev/null
         python3 tests/test_stage5_endtoend.py --bin-dir "$BIN" > "$OUT/$NAME/seed_$SEED.invariants" 2>&1
         keep_full "$OUT/$NAME/seed_$SEED" traffic_baseline.txt "$OUT/$NAME/seed_$SEED.log"
         echo "    $NAME: $(grep -c 'Reloaded traffic epoch' "$OUT/$NAME/seed_$SEED.log") reloads, " \

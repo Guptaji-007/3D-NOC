@@ -224,6 +224,43 @@ void Thermal_IF::hs_init()
 }
 /*===================================End of HS initialization=====================*/
 
+/*===================================Per-epoch steady temperature=================*/
+void Thermal_IF::epochSteady(const vector<double>& pwr, vector<double>& tile_temp)
+{
+	const char *kind[3] = {"router", "uP_mem", "uP_mac"};
+	char name[40];
+	double *power = hotspot_vector(hs_model);   // calloc: package nodes stay at 0
+	double *temp  = hotspot_vector(hs_model);
+	vector<int> where(pwr.size(), -1);          // pwr index -> HotSpot block index
+	int hs_lyr, hs_base, m, n, o, k, hs_idx;
+
+	for (hs_lyr = 0, hs_base = 0; hs_lyr < hs_model->grid->n_layers; hs_lyr++) {
+		if (hs_model->grid->layers[hs_lyr].has_power)
+			for (o = 0; o < mesh_dim_z; o++)
+			for (n = 0; n < mesh_dim_y; n++)
+			for (m = 0; m < mesh_dim_x; m++)
+				for (k = 0; k < 3; k++) {
+					sprintf(name, "%s[%d][%d][%d]", kind[k], m, n, o);
+					hs_idx = get_blk_index(hs_model->grid->layers[hs_lyr].flp, name);
+					if (hs_idx != -1) {
+						int idx = 3 * xyz2Id(m, n, o) + k;
+						power[hs_base + hs_idx] = pwr[idx];
+						where[idx] = hs_base + hs_idx;
+					}
+				}
+		hs_base += hs_model->grid->layers[hs_lyr].flp->n_units;
+	}
+	set_temp(hs_model, temp, hs_model->config->init_temp);   // starting guess
+	steady_state_temp(hs_model, power, temp);
+
+	tile_temp.assign(pwr.size() / 3, -273.15);
+	for (size_t idx = 0; idx < pwr.size(); idx++)
+		if (where[idx] != -1)
+			tile_temp[idx / 3] = max(tile_temp[idx / 3], temp[where[idx]] - 273.15);
+	free_dvector(power);
+	free_dvector(temp);
+}
+
 /*===================================Compute Steady Temperature===================*/
 void Thermal_IF::hs_steady( NoximTile *t[MAX_STATIC_DIM][MAX_STATIC_DIM][MAX_STATIC_DIM] )
 {
@@ -385,7 +422,7 @@ void Thermal_IF::hs_temperature(vector<double>& instPwr)
 				r_nm   = sprintf(router_name, "router[%d][%d][%d]", m, n, o);
 				mem_nm = sprintf(mem_name   , "uP_mem[%d][%d][%d]", m, n, o);
 				mac_nm = sprintf(mac_name   , "uP_mac[%d][%d][%d]", m, n, o);
-				idx = 3*(m + n*mesh_dim_y + o*mesh_dim_y*mesh_dim_x);
+				idx = 3 * xyz2Id(m, n, o);   // was m + n*mesh_dim_y + ...: wrong tile on non-square meshes
 				//router
 				hs_idx = get_blk_index(hs_model->grid->layers[hs_lyr].flp, router_name);
 				if(hs_idx != -1){

@@ -17,11 +17,16 @@ requires the two to agree:
       per-tile energy counters
   V3  per-tile energy export  ==  Noxim's own end-of-run power and energy
   V4  makespan  ==  latest last-flit cycle over all flows in the state files
-  V5  peak tile / region power  ==  recomputed from the per-epoch states
+  V5  peak tile / region power  ==  recomputed from the per-epoch states;
+      with -epoch_temp also epoch peak / mean temperature and the MTTF
+      (reliability.py on the temperatures read here, not epoch_hotspot's)
   V6  every cell of the comparison table  ==  recomputed from the raw logs
       (own parser, own statistics), plus one cell worked out step by step
   V7  existing measurement / whole-run test suites pass on the kept runs
   V8  (with --temp-log) does the static TEMP_THRESHOLD ever block a tile?
+  V9  (with arrival times) no application starts before it arrives: every
+      run's metrics, and every edge of every ledger a kept run used, against
+      the arrivals file saved with the results
 
 Exit status 0 when every check passes.
 """
@@ -34,6 +39,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from reliability import system_mttf  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
@@ -150,7 +158,7 @@ def check_v1(a: Audit, root: Path) -> None:
             r = read_log(log)
             if not r["completed"]:
                 bad.append(f"{vdir.name}/{log.name}: Noxim did not finish")
-            if vdir.name != "static" and r["reloads"] == 0:
+            if not vdir.name.startswith("static") and r["reloads"] == 0:
                 bad.append(f"{vdir.name}/{log.name}: 0 reloads - the run never re-mapped")
     a.result("V1", not bad and n > 0,
              f"every run finished and every dynamic run re-mapped ({n} runs)", "\n".join(bad))
@@ -204,13 +212,34 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                     if err > worst[tag]:
                         worst[tag], where[tag] = err, f"{name}/{seed} epoch {n} node {node}"
         # precision of the exported counters (printed to 6 significant digits):
-        # worst relative error that rounding can put into one epoch's delta
-        for p, q in zip(states, states[1:]):
-            e0, e1 = energies(p, "heat"), energies(q, "heat")
-            for node, v in e1.items():
-                delta = v - e0.get(node, 0.0)
-                if delta > 0 and v > 0:
-                    prec = max(prec, 0.5e-5 * v / delta)
+        # carry the worst-case rounding of every counter through the same
+        # pipeline as ema_series (delta, smoothing, / hottest), at the epochs
+        # the mapper was called, giving the largest error rounding can put
+        # into a heat value the mapper received (0..1 scale, the gate's).
+        # Measuring it against a single epoch's delta instead overstates it
+        # for quiet epochs late in a long run, which smoothing damps.
+        used = {n for n, p in resumes.items() if resume_values(p, "H")}
+        ema, rerr, prev = {}, {}, None
+        for st in states:
+            now = energies(st, "heat")
+            if not now:
+                continue
+            before = energies(prev, "heat") if prev else {}
+            if st["_n"] in used:
+                new_v, new_e = {}, {}
+                for node, v in now.items():
+                    b = before.get(node, 0.0)
+                    delta = max(0.0, v - b)
+                    d_err = 0.5e-5 * (abs(v) + abs(b))
+                    new_v[node] = smoothing * delta + (1 - smoothing) * ema.get(node, delta)
+                    new_e[node] = smoothing * d_err + (1 - smoothing) * rerr.get(node, d_err)
+                ema, rerr = new_v, new_e
+                top_node = max(ema, key=ema.get) if ema else None
+                top = ema.get(top_node, 0.0)
+                if top > 0:
+                    prec = max(prec, max((e + rerr[top_node] * ema[n] / top) / top
+                                         for n, e in rerr.items()))
+            prev = st
     for tag, label in (("H", "heat"), ("C", "congestion")):
         if count[tag] == 0:
             a.result(f"V2{tag}", None, f"no {label} values to check (no new-generator run kept)")
@@ -223,8 +252,8 @@ def check_v2(a: Audit, runs, smoothing: float) -> None:
                      if worst[tag] > 1e-5 else "")
     if prec:
         a.result("V2p", None if prec < 0.01 else False,
-                 f"counter precision: rounding in the state files can move one epoch's "
-                 f"energy by at most {prec * 100:.3f} %")
+                 f"counter precision: rounding in the state files can move a heat value "
+                 f"the mapper received (0..1) by at most {prec:.4f}")
 
 
 def check_v3(a: Audit, runs) -> None:
@@ -312,7 +341,7 @@ def neighbours(n: int, gw: int, gl: int, gh: int):
 
 def check_v5(a: Audit, runs, dims) -> None:
     gw, gl, gh = dims
-    bad, n, tails = [], 0, []
+    bad, n, tails, n_temp = [], 0, [], 0
     for name, seed, d in runs:
         ep = d / "epoch_traffic"
         hj = d.parent / "hotspot.json"
@@ -320,6 +349,7 @@ def check_v5(a: Audit, runs, dims) -> None:
             continue
         saved = json.loads(hj.read_text())
         prev, prev_cycle, tile, region = {}, 0, 0.0, 0.0
+        temps = []                 # (per-tile C in node order, cycles)
         for st in epoch_states(ep):
             cum = energies(st, "heat")
             if not cum:
@@ -330,9 +360,20 @@ def check_v5(a: Audit, runs, dims) -> None:
                 tile = max(tile, max(p.values()))
                 region = max(region, max(v + sum(p.get(m, 0.0) for m in neighbours(k, gw, gl, gh))
                                          for k, v in p.items()))
+                rs = st.get("routers") or []
+                if rs and all("temp_c" in r for r in rs):
+                    by_node = {int(r["node"]): float(r["temp_c"]) for r in rs}
+                    temps.append(([by_node[k] for k in sorted(by_node)], cycles))
             prev, prev_cycle = cum, st["cycle"]
         n += 1
-        for key, mine in (("peak tile power", tile), ("peak region power", region)):
+        mine_all = [("peak tile power", tile), ("peak region power", region)]
+        if temps:
+            mine_all.append(("epoch peak temp", max(max(t) for t, _ in temps)))
+            mine_all.append(("epoch mean temp", sum(sum(t) / len(t) * c for t, c in temps)
+                             / sum(c for _, c in temps)))
+            mine_all += list(system_mttf(temps).items())
+            n_temp += 1
+        for key, mine in mine_all:
             theirs = saved.get(key)
             if not isinstance(theirs, (int, float)) or abs(mine - theirs) > 1e-9 * max(abs(mine), 1e-300):
                 bad.append(f"{name}/{seed} {key}: recomputed {mine:.6g}, table uses {theirs}")
@@ -342,7 +383,8 @@ def check_v5(a: Audit, runs, dims) -> None:
             if tot > 0:
                 tails.append((tot - sum(prev.values())) / tot)
     a.result("V5", not bad and n > 0,
-             f"peak tile and peak region power == independent recomputation ({n} runs)",
+             f"peak tile and peak region power == independent recomputation ({n} runs"
+             + (f"; epoch temperature and MTTF too, {n_temp} runs)" if n_temp else ")"),
              "\n".join(bad))
     if tails:
         a.result("V5t", None, f"activity after the last epoch boundary (not in the hot-spot "
@@ -356,13 +398,38 @@ def stats(xs: list[float]) -> tuple[float, float, float]:
     return m, sd, sd / math.sqrt(n) if n > 1 else 0.0
 
 
-def table_from_logs(root: Path) -> dict:
+def tsv_from_log(path: Path, makespan, dims) -> dict:
+    """TSV use, recomputed without parse_results.tsv_use: line by line, the
+    input port read from the '[p]' in the label (4 up and 5 down are the
+    vertical links, 0-5 all router-to-router hops), one value per layer."""
+    per_port = {}
+    for line in path.read_text(errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("Layer Routed flits["):
+            label, _, rest = s.partition(":")
+            per_port[int(label[label.index("[") + 1:label.index("]")])] = \
+                [float(v) for v in rest.split()]
+    if any(p not in per_port for p in range(6)):
+        return {}
+    vertical = sum(per_port[4]) + sum(per_port[5])
+    hops = sum(v for p in range(6) for v in per_port[p])
+    out = {"TSV flits": vertical}
+    if hops:
+        out["TSV share"] = vertical / hops * 100
+    if dims and makespan and len(per_port[4]) == dims[2] > 1:
+        channels = 2 * dims[0] * dims[1] * (dims[2] - 1)   # up + down per vertical link
+        out["TSV util"] = vertical / (channels * makespan) * 100
+    return out
+
+
+def table_from_logs(root: Path, dims=None) -> dict:
     """variant -> seed -> metric, from the raw logs and hotspot files only."""
     data = {}
     for vdir in sorted(p for p in root.iterdir() if p.is_dir()):
         for log in sorted(vdir.glob("seed_*.log")):
             seed = log.stem.split("_")[1]
             m = read_log(log)
+            m.update(tsv_from_log(log, m.get("makespan"), dims))
             hj = vdir / f"seed_{seed}" / "hotspot.json"
             if hj.is_file():
                 h = json.loads(hj.read_text())
@@ -388,6 +455,7 @@ def table_from_logs(root: Path) -> dict:
                     for block in re.findall(r"XY\d+ = \[\n(.*?)\n\]", text[at:], re.S):
                         for row in block.split("\n")[:8]:     # 8 rows of 16, then pads
                             vals += [float(v) for v in row.split("\t")[:16]]
+                    vals = [v for v in vals if v == v and abs(v) != float("inf")]
                     if vals:
                         m["steady peak"] = max(vals)
                         m["steady avg"] = sum(vals) / len(vals)
@@ -417,12 +485,12 @@ def my_cell(a: dict, b: dict, key: str):
     return m / base * 100, mark, seeds, diffs, base, sd, se
 
 
-def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
+def check_v6(a: Audit, root: Path, example: tuple[str, str, str], dims=None) -> None:
     sys.path.insert(0, str(HERE))
     import compare_variants as cv          # the code that printed the table
     cv.TEST = "t"
     theirs = cv.load(root)
-    mine = table_from_logs(root)
+    mine = table_from_logs(root, dims)
     their_key = {"flits": "received flits", "avg delay": "avg delay (cyc)",
                  "max delay": "max delay (cyc)", "buffer wait": "avg buffer wait (cyc)",
                  "throughput": "avg throughput", "energy": "total energy (J)",
@@ -430,7 +498,9 @@ def check_v6(a: Audit, root: Path, example: tuple[str, str, str]) -> None:
                  "peak tile P": "peak tile power", "peak region P": "peak region power",
                  "peak temp": "peak temp (C)", "avg temp": "avg temp (C)",
                  "hot reports": "hot reports",
-                 "steady peak": "steady peak (C)", "steady avg": "steady avg (C)"}
+                 "steady peak": "steady peak (C)", "steady avg": "steady avg (C)",
+                 "TSV flits": "TSV flits", "TSV share": "TSV share (%)",
+                 "TSV util": "TSV util (%)"}
     static = mine.get("static", {})
     ref = mine.get("dynamic", {})
     bad, cells = [], 0
@@ -484,17 +554,61 @@ def check_v7(a: Audit, runs) -> None:
     bad, n = [], 0
     for name, seed, d in runs:
         for label, script in suites:
-            if name == "static" and label == "stage 5":
+            if name.startswith("static") and label == "stage 5":
                 continue          # no generated tables in a static run
             r = subprocess.run([sys.executable, str(HERE / script), "--bin-dir", str(d)],
                                capture_output=True, text=True)
             n += 1
-            tail = (r.stdout.strip().splitlines() or [""])[-1]
+            # a crash prints nothing to stdout: show the error instead
+            tail = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or [""])[-1]
             if r.returncode != 0:
                 bad.append(f"{name}/{seed} {label}: {tail}")
     a.result("V7", not bad and n > 0,
              f"existing measurement and whole-run test suites pass on every kept run "
              f"({n} suite runs)", "\n".join(bad))
+
+
+def check_v9(a: Audit, root: Path, runs) -> None:
+    path = root / "arrivals.txt"
+    if not path.is_file():
+        a.result("V9", None, "no arrival times (every application queued at cycle 0)")
+        return
+    arrivals = {}
+    for line in path.read_text().splitlines():
+        f = line.split()
+        if len(f) >= 2 and not line.startswith("#"):
+            arrivals[int(f[0])] = int(f[1])
+    bad, n_runs, n_edges, no_ids = [], 0, 0, set()
+    # 1. every run (all versions, all seeds): starts as the metrics saw them
+    for pj in sorted(root.glob("*/seed_*/paper.json")):
+        m = json.loads(pj.read_text())
+        where = f"{pj.parent.parent.name}/{pj.parent.name}"
+        if m.get("early_starts") is None:
+            no_ids.add(pj.parent.parent.name)
+            continue
+        n_runs += 1
+        if m["early_starts"]:
+            bad.append(f"{where}: {m['early_starts']} applications started before arriving")
+    # 2. kept runs: every edge of every table the run used, straight from the
+    # ledgers (not through paper_metrics)
+    for name, seed, d in runs:
+        leds = sorted((d / "epoch_traffic").glob("ledger_epoch_*.json"))
+        leds += [p for p in (d / "task_ledger.json",) if p.is_file()]
+        for led in leds:
+            for app in json.loads(led.read_text()).get("apps", []):
+                due = arrivals.get(int(app["id"]), 0)
+                for e in app.get("edges", []):
+                    n_edges += 1
+                    if int(e["window_on"]) < due:
+                        bad.append(f"{name}/{seed} {led.name}: app {app['id']} opens at "
+                                   f"{e['window_on']}, arrives at {due}")
+                        break
+    a.result("V9", not bad and n_runs > 0,
+             f"no application starts before it arrives ({len(arrivals)} arrivals; "
+             f"{n_runs} runs' start times, {n_edges} ledger edges of the kept runs)",
+             "\n".join(bad))
+    if no_ids:
+        a.result("V9i", None, f"start times not recorded, not checked: {', '.join(sorted(no_ids))}")
 
 
 def check_v8(a: Audit, path: Path | None) -> None:
@@ -544,10 +658,11 @@ def main() -> int:
     check_v3(a, runs)
     check_v4(a, runs)
     check_v5(a, runs, dims)
-    check_v6(a, args.root, tuple(args.example.split(",")))
+    check_v6(a, args.root, tuple(args.example.split(",")), dims)
     a.say("")
     check_v7(a, runs)
     check_v8(a, args.temp_log)
+    check_v9(a, args.root, runs)
 
     fails = [r for r in a.rows if r[1] == "FAIL"]
     passes = [r for r in a.rows if r[1] == "PASS"]

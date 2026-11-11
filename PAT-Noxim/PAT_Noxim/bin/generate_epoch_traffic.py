@@ -322,7 +322,7 @@ def load_epoch_state(path: Path) -> dict:
     charges against its budget.
     """
     empty = {"done": set(), "armed": {}, "origin": {}, "runtime": {},
-             "heat": {}, "congestion": {}}
+             "heat": {}, "congestion": {}, "temp": {}}
     if not path.is_file():
         return empty
     try:
@@ -335,6 +335,7 @@ def load_epoch_state(path: Path) -> dict:
             "heat": {int(k): float(v) for k, v in data.get("heat", {}).items()},
             "congestion": {int(k): float(v)
                            for k, v in data.get("congestion", {}).items()},
+            "temp": {int(k): float(v) for k, v in data.get("temp", {}).items()},
         }
     except (ValueError, AttributeError) as error:
         raise ValueError(f"{path}: unreadable epoch-state file") from error
@@ -349,7 +350,7 @@ def save_epoch_state(path: Path, state: dict) -> None:
             json.dump({"done": sorted(state["done"]),
                        **{key: {str(k): v for k, v in sorted(state[key].items())}
                           for key in ("armed", "origin", "runtime", "heat",
-                                      "congestion")}},
+                                      "congestion", "temp")}},
                       handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
@@ -413,6 +414,26 @@ def measured_heat(history: list[dict], previous: dict[int, float],
         delta = max(0.0, value - before.get(node, 0.0))
         ema[node] = (smoothing * delta
                      + (1.0 - smoothing) * previous.get(node, delta))
+    return ema
+
+
+def measured_temp(history: list[dict], previous: dict[int, float],
+                  smoothing: float) -> dict[int, float]:
+    """Per-tile temperature (C) for the reliability-aware objective.
+
+    Noxim run with -epoch_temp gives each tile the steady-state temperature
+    of the epoch that just ended ("temp_c"). Smoothed like heat, which also
+    stands in for the chip's thermal inertia. Unlike heat it is NOT
+    normalised: failure rates depend on absolute temperature. Returns {}
+    when Noxim wrote no temperatures.
+    """
+    snapshots = [h["routers"] for h in history if h.get("routers")]
+    if not snapshots or "temp_c" not in snapshots[-1][0]:
+        return {}
+    ema = {}
+    for r in snapshots[-1]:
+        node, value = int(r["node"]), float(r["temp_c"])
+        ema[node] = smoothing * value + (1.0 - smoothing) * previous.get(node, value)
     return ema
 
 
@@ -494,7 +515,9 @@ def mapper_events(log_text: str) -> dict[str, list[int]]:
     for key, pattern in (("placed", r"Resume-mapped Application (\d+)"),
                          ("deferred", r"Deferred Application (\d+)"),
                          ("waiting", r"Waiting Application (\d+)"),
-                         ("filled", r"Fill-placed Application (\d+)")):
+                         ("filled", r"Fill-placed Application (\d+)"),
+                         ("early", r"Early-started Application (\d+)"),
+                         ("gate_fallback", r"Gate-fallback Application (\d+)")):
         events[key] = [int(m) for m in re.findall(pattern, log_text)]
     return events
 
@@ -524,13 +547,15 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
                       epoch_index: int, remaining: dict[int, int],
                       origin: dict[int, int],
                       heat: dict[int, float] | None = None,
-                      congestion: dict[int, float] | None = None) -> None:
+                      congestion: dict[int, float] | None = None,
+                      temp: dict[int, float] | None = None) -> None:
     """Line-oriented handoff to the mapper's --resume mode.
 
         S <app_id> <status> <placed_epoch> <remaining_cycles> <original_start>
         P <app_id> <task_index> <flat_node_id>
         H <flat_node_id> <heat in [0,1]>
         C <flat_node_id> <router load in [0,1]>
+        T <flat_node_id> <temperature in C>
 
     Placements are emitted only for running applications: those are pinned
     exactly where they are so in-flight transfers are never disturbed. Done
@@ -567,6 +592,10 @@ def write_resume_file(path: Path, ledger: dict, status: dict[int, str],
         # mapper's congestion weight (gamma) is non-zero.
         for node, value in sorted((congestion or {}).items()):
             handle.write(f"C {node} {value:.6f}\n")
+        # Measured, smoothed tile temperature; used only by the mapper's
+        # reliability term (MAPPER_REL) and absolute temperature gate.
+        for node, value in sorted((temp or {}).items()):
+            handle.write(f"T {node} {value:.3f}\n")
 
 
 def run_mapper(mapper: Path, graph: Path, resume_file: Path, start: int,
@@ -819,6 +848,8 @@ def main() -> int:
                                         args.heat_smoothing)
         durable["congestion"] = measured_congestion(
             history, durable["congestion"], args.heat_smoothing)
+        durable["temp"] = measured_temp(history, durable["temp"],
+                                        args.heat_smoothing)
         # Neighbourhood spreading (step 7) is applied to what the mapper sees,
         # not to the stored average, so the smoothing stays a pure time filter.
         lateral = float(os.environ.get("MAPPER_HEAT_LATERAL", "0") or 0)
@@ -826,7 +857,7 @@ def main() -> int:
         effective = spread_heat(durable["heat"], ledger["mesh"], lateral, vertical)
         write_resume_file(resume_file, ledger, status, epoch_index, remaining,
                           origin, normalise(effective),
-                          normalise(durable["congestion"]))
+                          normalise(durable["congestion"]), durable["temp"])
 
         def keep_previous_table(reason: str) -> int:
             # Noxim keeps the previous table when generation fails, so the
@@ -850,8 +881,15 @@ def main() -> int:
         (args.output.parent / f"mapper_epoch_{epoch_index:03d}.log").write_text(
             mapper_log, encoding="utf-8")
 
-        rows = [(s, d, pir, por, on, off, -1)
-                for s, d, pir, por, on, off in read_traffic_rows(produced)]
+        # An empty table is a normal outcome: nothing is running and the mapper
+        # placed nothing this epoch (a temperature limit can block every free
+        # core). It must take the kept-table path, which saves the smoothed heat
+        # and temperature; raising here lost them for every later epoch.
+        try:
+            rows = [(s, d, pir, por, on, off, -1)
+                    for s, d, pir, por, on, off in read_traffic_rows(produced)]
+        except ValueError as error:
+            return keep_previous_table(str(error))
         errors = check_invariants(rows, ledger, {}, start, end)
         if errors:
             return keep_previous_table("; ".join(errors))
@@ -859,6 +897,14 @@ def main() -> int:
         new_ledger = args.mapper.resolve().parent / "mapping" / "task_ledger.json"
         new_ledger_data = load_ledger(new_ledger)
         write_atomic(args.output, rows)
+
+        # Early start (MAPPER_EARLY): an application placed ahead of its
+        # planned start opens its rows at this boundary, so from now on that
+        # is its start. Recording it keeps charging, the resume file and the
+        # JIT rules consistent with what is actually injected.
+        for app_id in mapper_events(mapper_log)["early"]:
+            if origin.get(app_id, start) > start:
+                origin[app_id] = start
 
         # Charge only what the NEW table actually contains: an application the
         # mapper deferred, or chose to leave for a later epoch, injects nothing.
@@ -875,6 +921,12 @@ def main() -> int:
             ledger_text, encoding="utf-8")
 
         events = mapper_events(mapper_log)
+        # time spent inside the mapping algorithm this epoch, as the mapper
+        # reports it (PAIR's "Running time"); summed by paper_metrics.py
+        report = args.mapper.resolve().parent / "mapping" / "pair_algorithm_report_values.txt"
+        m = re.search(r"Running time:\s*([\d.eE+-]+)",
+                      report.read_text(errors="replace")) if report.is_file() else None
+        events["mapper_seconds"] = float(m.group(1)) if m else None
         append_arming_log(arming_log, {
             "epoch": epoch_index, "start": start, "end": end,
             "outcome": "generated",

@@ -43,6 +43,8 @@ struct NoximGlobalParams {
     static char                         traffic_table_filename[128];
     static int                          simulation_time;
 	static int                          traffic_epoch_cycles;
+	static bool                         epoch_temp;   // -epoch_temp: per-epoch steady temperature in the state files
+	static double                       epoch_temp_scale;   // -epoch_temp_scale: power factor for that temperature
 	static char                         traffic_epoch_dir[256];
 	static char                         traffic_epoch_generator[256];
 	static char                         traffic_epoch_candidate[256];

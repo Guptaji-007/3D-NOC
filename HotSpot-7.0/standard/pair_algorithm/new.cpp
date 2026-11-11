@@ -79,6 +79,59 @@ double place_gamma = 0.0;
 // above this fraction of the hottest tile are not offered for placement - the
 // live counterpart of the static path's TEMP_THRESHOLD block. 0 = off.
 double place_heat_gate = 0.0;
+// Gate fallback (MAPPER_GATE_FALLBACK=1 / --gate-fallback): the gate becomes a
+// preference instead of a ban. An application whose turn has come but that
+// does not fit on the cores the gate leaves is retried in the same epoch with
+// the gated cores offered again (the heat term still prefers the cooler
+// ones), instead of waiting for the next epoch boundary. Early starts stay
+// gated. Off by default.
+bool place_gate_fallback = false;
+// Reliability term (MAPPER_REL=<weight> / --rel <weight>): each core is
+// charged its temperature-driven failure rate relative to the hottest core,
+//     rel = exp(Ea/k * (1/T_hottest - 1/T))   in (0, 1], hottest core = 1,
+// (Arrhenius, as in Black's equation for electromigration). The system fails
+// when any core fails, so its failure rate is the sum over cores, and heating
+// core i by dT adds about lambda_i * Ea/(k T_i^2) * dT: loading an already hot
+// core costs exponentially more than loading a cool one. Needs the T lines
+// of the resume file (Noxim -epoch_temp). Independent of the heat gate: use
+// either, or both. 0 = off.
+double place_rel = 0.0;
+double place_rel_ea = 0.9;      // activation energy in eV (MAPPER_REL_EA)
+// Absolute temperature limit (MAPPER_TEMP_LIMIT=<C> / --temp-limit <C>):
+// free cores at or above it are not offered, like the heat gate but on
+// measured temperature instead of activity relative to the hottest tile
+// (Li's thermal constraint). 0 = off.
+double place_temp_limit = 0.0;
+// Early start (resume mode with JIT): once every application whose turn has
+// come is placed, applications whose planned start is still in the future
+// are placed now if a region is free, in order of planned start, and start at
+// this epoch boundary. All applications of the workload are queued from
+// cycle 0 - the static plan only delays them for lack of cores - so starting
+// one early does not run it before it exists. An application that does not
+// fit simply keeps waiting for its turn (not a deferral). Off by default.
+bool place_early = false;
+// Queue order (MAPPER_ORDER=lpt / --lpt): offer applications longest
+// (remaining) runtime first instead of in file order - Graham's
+// longest-processing-time rule. In the static plan, long applications placed
+// last finish last and set the makespan. Applies to the static plan and to
+// resume mode. Off by default (file order, the original algorithm).
+bool place_lpt = false;
+// Arrival times (MAPPER_ARRIVALS=<file>, one "<app id> <cycle>" per line; the
+// app id is the ledger's, graph tN = N + 1). An application does not exist
+// before it arrives: the static plan offers it only once its clock has
+// reached that cycle, and moves the clock to the next arrival as well as to
+// the next completion; resume mode never places it in an epoch that ends
+// before it arrives. Unset: every application arrives at cycle 0, and the
+// static plan is exactly the original algorithm.
+map<int, int> arrival_cycle;
+static int arrival_of(int app_id)
+{
+    map<int, int>::iterator it = arrival_cycle.find(app_id);
+    return it == arrival_cycle.end() ? 0 : it->second;
+}
+
+static vector<size_t> placement_order();
+set<int> early_started;   // placed this epoch ahead of their planned start
 // Step 9: fill instead of defer (resume mode only). When neither the ox-plow
 // sweep nor the original fallback finds room, the application used to wait an
 // epoch even with enough free cores on the chip - they were just not inside
@@ -124,6 +177,10 @@ struct Core
     // Measured traffic through this tile's router over recent epochs,
     // normalised to [0,1]. From the resume file's C lines; zero otherwise.
     double congestion = 0.0;
+
+    // Failure rate relative to the hottest core, from the resume file's T
+    // lines (see place_rel); zero when no temperature was measured.
+    double rel = 0.0;
 
     // Updated signature to take int instead of string
     void updateOcc(int freeness, int t_id, int blockedNess)
@@ -918,6 +975,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                 vector<pair<Core*, Core*>> current_target_cores;
                 int steps = 0;
                 double heat = 0.0; // sum of per-brick heat, each in [0,1]
+                double rel = 0.0;  // sum of per-brick reliability weight, each in (0,1]
                 
                 // Sweep in an ox-plow (zig-zag) pattern starting from (cx, cy)
                 // We sweep downwards, bounding our horizontal width by 'w'
@@ -941,6 +999,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                             if (c1->isFree && c1->isnotBlocked && c2->isFree && c2->isnotBlocked) {
                                 current_target_cores.push_back({c1, c2});
                                 heat += 0.5 * (c1->heat + c2->heat);
+                                rel += c1->rel + c2->rel;   // both cores carry load
                             }
                         }
                     }
@@ -950,7 +1009,7 @@ static void oxplow_search(int numPairs, int w, vector<pair<Core*, Core*>> &best_
                 // alpha = 1, beta = 0 the cost equals steps exactly, so this is
                 // the original "tightest footprint" rule, ties included.
                 if (current_target_cores.size() == numPairs) {
-                    double cost = place_alpha * steps + place_beta * heat;
+                    double cost = place_alpha * steps + place_beta * heat + place_rel * rel;
                     if (place_gamma != 0.0) {
                         int x0 = Gw, x1 = -1, y0 = Gl, y1 = -1;
                         for (size_t b = 0; b < current_target_cores.size(); b++) {
@@ -1006,17 +1065,18 @@ static vector<pair<Core*, Core*>> split_search(int numPairs) {
         sort(by_dist.begin(), by_dist.end());
 
         vector<pair<Core*, Core*>> cand;
-        double dist = 0.0, heat = 0.0, load = 0.0;
+        double dist = 0.0, heat = 0.0, load = 0.0, rel = 0.0;
         for (int k = 0; k < numPairs; k++) {
             pair<Core*, Core*> br = free_list[by_dist[k].second];
             cand.push_back(br);
             dist += by_dist[k].first;
             heat += 0.5 * (br.first->heat + br.second->heat);
             load += 0.5 * (br.first->congestion + br.second->congestion);
+            rel += br.first->rel + br.second->rel;
         }
         // No bounding box across layer pairs: congestion is the candidate's
         // own mean load, scaled by numPairs as in the sweep.
-        double cost = place_alpha * dist + place_beta * heat + place_gamma * load;
+        double cost = place_alpha * dist + place_beta * heat + place_gamma * load + place_rel * rel;
         if (cost < min_cost) {
             min_cost = cost;
             best = cand;
@@ -1430,6 +1490,29 @@ void free_mesh()
                 }
 }
 
+// The static plan's next event when arrival times are set: the earliest
+// arrival of an application not yet placed, or the earliest completion on
+// the chip, whichever comes first (a completion at the same cycle is
+// processed, and the arrival then counts as reached).
+void advance_time()
+{
+    int next_arrival = INT_MAX, next_death = INT_MAX;
+    for (size_t i = 0; i < apps.size(); i++)
+        if (!mapped[i] && arrival_of(apps[i].id) > total_sim_time)
+            next_arrival = min(next_arrival, arrival_of(apps[i].id));
+    for (int i = 0; i < Gh; i++)
+        for (int j = 0; j < Gl; j++)
+            for (int k = 0; k < Gw; k++)
+                if (mesh[k][j][i].task_id_int != -1)
+                    next_death = min(next_death, mesh[k][j][i].time_of_death);
+    if (next_arrival < next_death)
+    {
+        total_sim_time = next_arrival;
+        return;
+    }
+    free_mesh();
+}
+
 // ===================== Phase 3b: epoch resume mode =========================
 // The mapper is re-invoked at every epoch boundary with the runtime's view of
 // which applications finished, which are mid-flight, and where the mid-flight
@@ -1447,6 +1530,7 @@ map<int, int> resume_remaining;             // app id -> leftover injection budg
 map<int, int> resume_origin;                // app id -> start cycle in the ORIGINAL schedule
 map<int, double> resume_heat;               // flat node id -> measured activity in [0,1]
 map<int, double> resume_congestion;         // flat node id -> measured router load in [0,1]
+map<int, double> resume_temp;               // flat node id -> measured temperature in C
 map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node id
 
 // Resume file is deliberately line-oriented rather than JSON so the mapper
@@ -1455,6 +1539,7 @@ map<int, map<int, int>> resume_placement;   // app id -> task index -> flat node
 //   P <app_id> <task_index> <flat_node_id>
 //   H <flat_node_id> <heat>     measured, smoothed tile activity in [0,1]
 //   C <flat_node_id> <load>     measured, smoothed router load in [0,1]
+//   T <flat_node_id> <temp>     measured, smoothed tile temperature in C
 bool load_resume(const char *path)
 {
     ifstream fin(path);
@@ -1507,9 +1592,18 @@ bool load_resume(const char *path)
             if (ss >> node >> load)
                 resume_congestion[node] = load;
         }
+        else if (tag == "T")
+        {
+            int node;
+            double t;
+            if (ss >> node >> t)
+                resume_temp[node] = t;
+        }
     }
     return true;
 }
+
+vector<Core *> gated_cores;   // cores the heat gate blocked this epoch
 
 // Rebuild the mesh occupancy that the runtime actually observed.
 void apply_resume_state()
@@ -1532,7 +1626,10 @@ void apply_resume_state()
             // hottest. Only free-core selection checks isnotBlocked, so
             // running applications are unaffected.
             if (place_heat_gate > 0.0 && h->second >= place_heat_gate)
+            {
                 mesh[x][y][z].isnotBlocked = 0;
+                gated_cores.push_back(&mesh[x][y][z]);
+            }
         }
     }
     for (map<int, double>::iterator c = resume_congestion.begin(); c != resume_congestion.end(); ++c)
@@ -1543,6 +1640,30 @@ void apply_resume_state()
         int x = (node - z * Gw * Gl) % Gw;
         if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
             mesh[x][y][z].congestion = c->second;
+    }
+
+    // Measured temperature: reliability weight of every core, and the
+    // absolute temperature limit. Both only touch free-core selection.
+    double t_hot = -1e9;
+    for (map<int, double>::iterator t = resume_temp.begin(); t != resume_temp.end(); ++t)
+        t_hot = max(t_hot, t->second);
+    const double k_boltzmann = 8.617333e-5;   // eV/K
+    for (map<int, double>::iterator t = resume_temp.begin(); t != resume_temp.end(); ++t)
+    {
+        int node = t->first;
+        int z = node / (Gw * Gl);
+        int y = (node - z * Gw * Gl) / Gw;
+        int x = (node - z * Gw * Gl) % Gw;
+        if (x >= 0 && x < Gw && y >= 0 && y < Gl && z >= 0 && z < Gh)
+        {
+            mesh[x][y][z].rel = exp(place_rel_ea / k_boltzmann
+                                    * (1.0 / (t_hot + 273.15) - 1.0 / (t->second + 273.15)));
+            if (place_temp_limit > 0.0 && t->second >= place_temp_limit && mesh[x][y][z].isnotBlocked)
+            {
+                mesh[x][y][z].isnotBlocked = 0;
+                gated_cores.push_back(&mesh[x][y][z]);
+            }
+        }
     }
 
     for (size_t i = 0; i < apps.size(); i++)
@@ -1612,13 +1733,39 @@ void apply_resume_state()
 // Unlike pair_algorithm() this never calls free_mesh(): evicting running work
 // would corrupt in-flight transfers. An application that does not fit right
 // now is simply deferred to a later epoch, when more cores have been released.
+// Indices of apps in the order they are offered for placement.
+static vector<size_t> placement_order()
+{
+    vector<size_t> order(apps.size());
+    for (size_t i = 0; i < order.size(); i++)
+        order[i] = i;
+    if (place_lpt)
+        stable_sort(order.begin(), order.end(), [](size_t a, size_t b) {
+            int ra = apps[a].runtime, rb = apps[b].runtime;
+            map<int, int>::iterator x = resume_remaining.find(apps[a].id);
+            map<int, int>::iterator y = resume_remaining.find(apps[b].id);
+            if (x != resume_remaining.end() && x->second > 0) ra = x->second;
+            if (y != resume_remaining.end() && y->second > 0) rb = y->second;
+            return ra > rb;
+        });
+    return order;
+}
+
 void pair_algorithm_resume(double &algo_time)
 {
     int epoch_end = resume_start_cycle + resume_epoch_cycles;
-    for (size_t i = 0; i < apps.size(); i++)
+    vector<size_t> order = placement_order();
+    for (size_t k = 0; k < order.size(); k++)
     {
+        size_t i = order[k];
         if (mapped[i])
             continue;
+        if (arrival_of(apps[i].id) >= epoch_end)
+        {
+            cout << "Waiting Application " << apps[i].id
+                 << " (arrives at " << arrival_of(apps[i].id) << ")" << endl;
+            continue;
+        }
 
         // Just-in-time placement: an application whose scheduled start lies
         // beyond this epoch is left unplaced for now. Its cores are chosen in
@@ -1631,15 +1778,30 @@ void pair_algorithm_resume(double &algo_time)
             map<int, int>::iterator oit = resume_origin.find(apps[i].id);
             if (oit != resume_origin.end() && oit->second >= epoch_end)
             {
-                cout << "Waiting Application " << apps[i].id
-                     << " (starts at " << oit->second << ")" << endl;
+                if (!place_early)
+                    cout << "Waiting Application " << apps[i].id
+                         << " (starts at " << oit->second << ")" << endl;
                 continue;
             }
         }
 
         s = 0;
         vector<pair<int, int>> pairs = make_pairs(apps[i]);
-        if (mapping_application(pairs, apps[i].id, apps[i], 0, algo_time))
+        bool placed = mapping_application(pairs, apps[i].id, apps[i], 0, algo_time);
+        if (!placed && place_gate_fallback && !gated_cores.empty())
+        {
+            // In resume mode isnotBlocked is set only by the gate
+            // (Thermal_block() runs only in the static plan).
+            for (size_t c = 0; c < gated_cores.size(); c++)
+                gated_cores[c]->isnotBlocked = 1;
+            s = 0;
+            placed = mapping_application(pairs, apps[i].id, apps[i], 0, algo_time);
+            for (size_t c = 0; c < gated_cores.size(); c++)
+                gated_cores[c]->isnotBlocked = 0;
+            if (placed)
+                cout << "Gate-fallback Application " << apps[i].id << endl;
+        }
+        if (placed)
         {
             mapped[i] = true;
             resume_placed_epoch[apps[i].id] = resume_epoch_index;
@@ -1659,24 +1821,88 @@ void pair_algorithm_resume(double &algo_time)
             cout << ")" << endl;
         }
     }
+
+    // Early start: applications whose turn has not come yet, earliest planned
+    // start first. Runs after every due application above, so an early start
+    // never takes cores from an application whose turn has already come.
+    if (place_jit && place_early)
+    {
+        vector<pair<int, size_t>> queue;   // (planned start, index)
+        for (size_t i = 0; i < apps.size(); i++)
+        {
+            if (mapped[i])
+                continue;
+            map<int, int>::iterator oit = resume_origin.find(apps[i].id);
+            if (oit != resume_origin.end() && oit->second >= epoch_end
+                && arrival_of(apps[i].id) <= resume_start_cycle)
+                queue.push_back({oit->second, i});
+        }
+        if (place_lpt)
+        {
+            // longest remaining runtime first; queue.first is reused as the key
+            for (size_t q = 0; q < queue.size(); q++)
+            {
+                map<int, int>::iterator rit = resume_remaining.find(apps[queue[q].second].id);
+                int r = (rit != resume_remaining.end() && rit->second > 0)
+                        ? rit->second : apps[queue[q].second].runtime;
+                queue[q].first = -r;
+            }
+            stable_sort(queue.begin(), queue.end(),
+                        [](const pair<int, size_t> &a, const pair<int, size_t> &b) { return a.first < b.first; });
+            for (size_t q = 0; q < queue.size(); q++)
+                queue[q].first = resume_origin[apps[queue[q].second].id];
+        }
+        else
+            sort(queue.begin(), queue.end());
+        for (size_t q = 0; q < queue.size(); q++)
+        {
+            size_t i = queue[q].second;
+            s = 0;
+            vector<pair<int, int>> pairs = make_pairs(apps[i]);
+            if (mapping_application(pairs, apps[i].id, apps[i], 0, algo_time))
+            {
+                mapped[i] = true;
+                resume_placed_epoch[apps[i].id] = resume_epoch_index;
+                early_started.insert(apps[i].id);
+                if (!last_fill_mode.empty())
+                    cout << "Fill-placed Application " << apps[i].id
+                         << " (" << last_fill_mode << ")" << endl;
+                cout << "Early-started Application " << apps[i].id
+                     << " (planned " << queue[q].first << ")" << endl;
+                cout << "Resume-mapped Application " << apps[i].id << endl;
+            }
+            else
+                cout << "Waiting Application " << apps[i].id
+                     << " (starts at " << queue[q].first << ")" << endl;
+        }
+    }
 }
 // ==========================================================================
 
 void pair_algorithm(double& algo_time)
 {
     int cnt = 0;
+    bool first_round = true;
     while (cnt < apps.size())
     {
-        if (cnt != 0)
+        if (!arrival_cycle.empty())
+        {
+            if (!first_round)
+                advance_time();
+        }
+        else if (cnt != 0)
         {
             free_mesh();
             //fillGaps(); // Now uses reliability check
         }
+        first_round = false;
 
         Thermal_block();
-        for (int i = 0; i < apps.size(); i++)
+        vector<size_t> order = placement_order();
+        for (size_t k = 0; k < order.size(); k++)
         {
-            if (!mapped[i])
+            size_t i = order[k];
+            if (!mapped[i] && arrival_of(apps[i].id) <= total_sim_time)
             {
                 int ans = starting_point_condition();
                 s = (ans) ? ((Gh * Gw * Gl) - extra) / 4 : 0;
@@ -1868,6 +2094,37 @@ int main(int argc, char *argv[])
         place_heat_gate = atof(e);
     if (const char *e = getenv("MAPPER_FILL"))
         place_fill = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_EARLY"))
+        place_early = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_GATE_FALLBACK"))
+        place_gate_fallback = atoi(e) != 0;
+    if (const char *e = getenv("MAPPER_REL"))
+        place_rel = atof(e);
+    if (const char *e = getenv("MAPPER_REL_EA"))
+        place_rel_ea = atof(e);
+    if (const char *e = getenv("MAPPER_TEMP_LIMIT"))
+        place_temp_limit = atof(e);
+    if (const char *e = getenv("MAPPER_ORDER"))
+        place_lpt = !strcmp(e, "lpt");
+    if (const char *e = getenv("MAPPER_ARRIVALS"))
+        if (*e)
+        {
+            ifstream fa(e);
+            if (!fa.is_open())
+            {
+                cerr << "MAPPER_ARRIVALS: cannot open " << e << endl;
+                return 1;
+            }
+            string line;
+            while (getline(fa, line))
+            {
+                istringstream ss(line);
+                int id, cycle;
+                if (line.empty() || line[0] == '#' || !(ss >> id >> cycle))
+                    continue;
+                arrival_cycle[id] = cycle;
+            }
+        }
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp(argv[a], "--alpha") && a + 1 < argc)
@@ -1886,6 +2143,18 @@ int main(int argc, char *argv[])
             place_heat_gate = atof(argv[++a]);
         else if (!strcmp(argv[a], "--fill"))
             place_fill = true;
+        else if (!strcmp(argv[a], "--early"))
+            place_early = true;
+        else if (!strcmp(argv[a], "--gate-fallback"))
+            place_gate_fallback = true;
+        else if (!strcmp(argv[a], "--rel") && a + 1 < argc)
+            place_rel = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--rel-ea") && a + 1 < argc)
+            place_rel_ea = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--temp-limit") && a + 1 < argc)
+            place_temp_limit = atof(argv[++a]);
+        else if (!strcmp(argv[a], "--lpt"))
+            place_lpt = true;
         else
         if (!strcmp(argv[a], "--resume") && a + 1 < argc)
         {
@@ -1913,12 +2182,27 @@ int main(int argc, char *argv[])
     // Fill changes only deferrals, which exist only between epochs; the
     // static path keeps evicting and retrying as before.
     place_fill = place_fill && resume_mode;
+    place_early = place_early && resume_mode && place_jit;
+    place_gate_fallback = place_gate_fallback && resume_mode
+                          && (place_heat_gate > 0.0 || place_temp_limit > 0.0);
     bool default_objective = (place_alpha == 1.0 && place_beta == 0.0 && !place_jit
-                              && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill);
+                              && place_gamma == 0.0 && place_heat_gate == 0.0 && !place_fill
+                              && !place_early && !place_lpt && !place_gate_fallback
+                              && place_rel == 0.0 && place_temp_limit == 0.0);
     if (!default_objective)
         cerr << "objective: alpha=" << place_alpha << " beta=" << place_beta
              << " gamma=" << place_gamma << " gate=" << place_heat_gate
-             << " jit=" << place_jit << " fill=" << place_fill << endl;
+             << " jit=" << place_jit << " fill=" << place_fill
+             << " early=" << place_early << " lpt=" << place_lpt
+             << " gate_fallback=" << place_gate_fallback
+             << " rel=" << place_rel << " rel_ea=" << place_rel_ea
+             << " temp_limit=" << place_temp_limit << endl;
+    if (resume_mode && (place_rel != 0.0 || place_temp_limit > 0.0) && resume_temp.empty())
+        cerr << "warning: MAPPER_REL / MAPPER_TEMP_LIMIT set but the resume file has no "
+                "temperatures (run Noxim with -epoch_temp); they have no effect" << endl;
+    if (!arrival_cycle.empty())
+        cerr << "arrivals: " << arrival_cycle.size() << " applications from "
+             << getenv("MAPPER_ARRIVALS") << endl;
 
     graphsUpdating(argc, argv);
     compute_pir_scale();
@@ -1989,7 +2273,13 @@ int main(int argc, char *argv[])
                    << ", \"gamma\": " << place_gamma
                    << ", \"heat_gate\": " << place_heat_gate
                    << ", \"jit\": " << (place_jit ? 1 : 0)
-                   << ", \"fill\": " << (place_fill ? 1 : 0) << "},\n";
+                   << ", \"fill\": " << (place_fill ? 1 : 0)
+                   << ", \"early\": " << (place_early ? 1 : 0)
+                   << ", \"lpt\": " << (place_lpt ? 1 : 0)
+                   << ", \"gate_fallback\": " << (place_gate_fallback ? 1 : 0)
+                   << ", \"rel\": " << place_rel
+                   << ", \"rel_ea\": " << place_rel_ea
+                   << ", \"temp_limit\": " << place_temp_limit << "},\n";
     taskLedger << "  \"apps\": [\n";
     bool ledger_first_app = true;
 
@@ -2093,7 +2383,8 @@ int main(int argc, char *argv[])
                                 {
                                     map<int, int>::iterator oit =
                                         resume_origin.find(apps[i].id);
-                                    if (oit != resume_origin.end() && oit->second > w_on)
+                                    if (oit != resume_origin.end() && oit->second > w_on
+                                        && !early_started.count(apps[i].id))
                                         w_on = oit->second;
                                 }
                                 else
@@ -2142,8 +2433,10 @@ int main(int argc, char *argv[])
             taskLedger << ",\n";
         ledger_first_app = false;
         taskLedger << "    {\"id\": " << apps[i].id
-                   << ", \"runtime\": " << apps[i].runtime
-                   << ", \"placed_epoch\": " << resume_placed_epoch[apps[i].id]
+                   << ", \"runtime\": " << apps[i].runtime;
+        if (!arrival_cycle.empty())   // only then, so the default ledger is unchanged
+            taskLedger << ", \"arrival\": " << arrival_of(apps[i].id);
+        taskLedger << ", \"placed_epoch\": " << resume_placed_epoch[apps[i].id]
                    << ", \"task_nodes\": [" << ledger_task_nodes.str() << "]"
                    << ", \"edges\": [" << ledger_edges.str() << "]}";
     }

@@ -101,11 +101,12 @@ def read_resume(path: Path) -> tuple[dict[int, dict], dict[int, dict[int, int]]]
             if len(f) < 4:
                 raise ValueError(f"{path}:{lineno}: malformed P line: {line!r}")
             placement.setdefault(int(f[1]), {})[int(f[2])] = int(f[3])
-        elif f[0] in ("H", "C"):
-            # measured tile heat for the placement objective; validated by
-            # the mapper verification, not needed by these checks
+        elif f[0] in ("H", "C", "T"):
+            # measured tile heat / congestion / temperature for the placement
+            # objective; validated by the mapper verification, not needed by
+            # these checks
             if len(f) < 3:
-                raise ValueError(f"{path}:{lineno}: malformed H line: {line!r}")
+                raise ValueError(f"{path}:{lineno}: malformed {f[0]} line: {line!r}")
         else:
             raise ValueError(f"{path}:{lineno}: unknown tag {f[0]!r}")
     return status, placement

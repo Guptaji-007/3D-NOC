@@ -39,4 +39,10 @@ OBJS_C_ORION = $(SRCS_C_ORION:.c=.o )
 OBJS_A = $(OBJS)
 OBJS_A += $(OBJS_C)
 OBJS_A += $(OBJS_C_ORION)
+
 include ./Makefile.defs
+
+# after the include: the first rule in the file is what a bare `make` builds
+# (noxim); Makefile.deps is empty, so without this a change to a header alone
+# (NoximParameters.h, ...) rebuilt nothing and the old binary kept running
+$(OBJS): $(wildcard ../src/*.h)
