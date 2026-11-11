@@ -2,7 +2,7 @@
 """One workload mixing the PAIR paper's three standard benchmark families.
 
     python3 make_standard_mix.py standard_mix.xml \
-        [--graph3-apps 20] [--vopd 6] [--dvopd 6] [--mwd 0] [--netrace dedup=2] \
+        [--graph3-apps 20] [--vopd 6] [--mwd 6] [--dvopd 0] [--netrace dedup=2] \
         [--volume-scale 0.25] [--order-seed 1] [--cores 256]
 
 Built from four standard files, each scaled down as in the earlier mixes:
@@ -16,6 +16,12 @@ Built from four standard files, each scaled down as in the earlier mixes:
                            make_netrace_mix.py builds it with its defaults:
                            run times / 1,000,000, volumes on the same scale
                            as in the netrace_mix runs
+
+Why no DVOPD by default: the published Onruntime program (not modified)
+produces an empty plan on 8x8x4 for every mix that contains DVOPD (checked
+with hpc/check_mix.sh on 11 November: graph3 + VOPD + DVOPD + dedup, and
+graph3 + VOPD + DVOPD + MWD, both empty), and maps the same mixes without
+DVOPD. MWD takes its place so every existing algorithm can be compared.
 
 Task weights (run times) and graph shapes are not changed. The applications
 are shuffled with --order-seed so the families arrive interleaved, and
@@ -80,8 +86,8 @@ def main() -> int:
     ap.add_argument("output", type=Path)
     ap.add_argument("--graph3-apps", type=int, default=20)
     ap.add_argument("--vopd", type=int, default=6)
-    ap.add_argument("--dvopd", type=int, default=6)
-    ap.add_argument("--mwd", type=int, default=0)
+    ap.add_argument("--dvopd", type=int, default=0)
+    ap.add_argument("--mwd", type=int, default=6)
     ap.add_argument("--netrace", default="dedup=2",
                     help="program=copies[,program=copies...] from netrace_mix")
     ap.add_argument("--volume-scale", type=float, default=0.25,
